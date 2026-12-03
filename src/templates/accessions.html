@@ -33,13 +33,14 @@
             <h2>Find accessions</h2>
             <label for="search">Accession ID</label>
             <input id="search" type="search" autocomplete="off" placeholder="Type ID, or browse list" maxlength="200">
+            <p id="search-message" class="muted" role="status"></p>
             <div class="actions"><label for="accession-file">Select from TXT or CSV
                 <input id="accession-file" type="file" accept=".txt,.csv,text/plain,text/csv">
             </label></div>
             <label id="column-field" for="accession-column" hidden>CSV accession column
                 <select id="accession-column"><option value="">Choose a column</option></select>
             </label>
-            <div class="actions"><button id="add-file" disabled>Add file accessions</button></div>
+            <div class="actions"><button id="add-file" disabled>Add file accessions</button><span id="file-message" role="status" aria-live="polite"></span></div>
             <p class="muted">Search and browse results, or load accessions from a file.</p>
             <h2>Returned accessions</h2>
             <div id="list" class="list" aria-label="Accessions"></div>
@@ -109,7 +110,7 @@ let searchSequence=0;
 let syncSequence=0;
 let jobSequence=0;
 let fileData;
-const list=document.getElementById('list'), details=document.getElementById('details'), status=document.getElementById('sync'), message=document.getElementById('message'), jobBanner=document.getElementById('job-banner');
+const list=document.getElementById('list'), details=document.getElementById('details'), status=document.getElementById('sync'), message=document.getElementById('message'), fileMessage=document.getElementById('file-message'), searchMessage=document.getElementById('search-message'), jobBanner=document.getElementById('job-banner');
 function request(url,body){return fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify(body)});}
 function setReady(value,pendingFiles=0,failedFiles=0){ready=value;const pending=selected.size&&[...selected].some(key=>pendingKeys.has(key));const disabled=!selected.size||saveBusy||exportBusy;document.getElementById('metadata').disabled=disabled;document.getElementById('copath').disabled=disabled;status.classList.toggle('ready',ready);status.textContent=pending?'Selected accessions have changes waiting for catalog sync. Export checks their current status when clicked.':ready?(failedFiles?`Catalog synced. ${failedFiles} batch file export(s) failed. Exports use catalog data.`:pendingFiles?`Catalog synced. ${pendingFiles} batch file(s) updating in background. Exports ready.`:'Catalog synced. Exports ready.'):'Catalog updating. Export checks current catalog state when clicked.';}
 async function refreshSelection(){
@@ -205,8 +206,8 @@ async function search(append=false){
     data.slides=[...catalog.slides.filter(slide=>pinnedKeys.has(slide.accession.trim().toLocaleLowerCase())&&!newSlides.has(slide.id)),...data.slides];
     data.versions={...catalog.versions,...data.versions};
     searchOffset=data.next_offset;document.getElementById('load-more').hidden=!data.has_more;
-    catalog=data;render();checkSync();}
-  catch(error){if(sequence===searchSequence){message.textContent=error.message;message.className='error';}}
+    catalog=data;render();searchMessage.textContent=data.accessions.length?`${data.accessions.length} accession(s) returned.`:'No accessions found.';searchMessage.className='muted';checkSync();}
+  catch(error){if(sequence===searchSequence){searchMessage.textContent=error.message;searchMessage.className='error';}}
 }
 async function checkSync(){
   const sequence=++syncSequence;
@@ -215,7 +216,7 @@ async function checkSync(){
   try{const includeSlides=!ready&&!jobBusy;const response=await request(urls.sync,{accession_keys:[...selected],include_slides:includeSlides});const data=await response.json();if(sequence!==syncSequence)return;const wasReady=ready;const changed=includeSlides&&JSON.stringify(catalog.slides)!==JSON.stringify(data.slides);if(pendingEdit&&!jobBusy&&Object.entries(pendingEdit.versions).some(([batch,version])=>data.versions[batch]!=null&&data.versions[batch]!==version))invalidatePreview();setReady(response.ok&&data.ready,data.pending_files,data.failed_files);if(ready){if(includeSlides)catalog.slides=data.slides;catalog.versions={...catalog.versions,...data.versions};if(!wasReady||changed)render();}}
   catch(error){if(sequence===syncSequence){setReady(false);status.textContent=error.message;}}
 }
-document.getElementById('search').addEventListener('input',()=>{clearTimeout(timer);timer=setTimeout(search,250);});
+document.getElementById('search').addEventListener('input',()=>{clearTimeout(timer);searchMessage.textContent='Searching…';searchMessage.className='muted';timer=setTimeout(search,250);});
 document.getElementById('toggle-all').addEventListener('click',()=>{const keys=catalog.accessions.map(item=>item.accession_key),unselect=keys.length&&keys.every(key=>selected.has(key));for(const key of keys){if(unselect)selected.delete(key);else selected.add(key);}invalidatePreview();setReady(false);render();checkSync();});
 document.getElementById('load-more').addEventListener('click',()=>search(true));
 document.getElementById('accession-file').addEventListener('change',async event=>{
@@ -223,8 +224,10 @@ document.getElementById('accession-file').addEventListener('change',async event=
   fileData=undefined;document.getElementById('add-file').disabled=true;
   const field=document.getElementById('column-field'),column=document.getElementById('accession-column');
   field.hidden=true;column.replaceChildren(new Option('Choose a column',''));
+  fileMessage.textContent='';fileMessage.className='';
   const file=event.target.files[0];if(!file)return;
   try{
+    fileMessage.textContent='Reading accession file…';
     fileData={name:file.name,text:new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer())};
     if(file.name.toLowerCase().endsWith('.csv')){
       const response=await request(urls.file,fileData),data=await response.json();if(!response.ok)throw Error(data.error);
@@ -232,14 +235,15 @@ document.getElementById('accession-file').addEventListener('change',async event=
       field.hidden=false;
     }else if(!file.name.toLowerCase().endsWith('.txt'))throw Error('Choose a .txt or .csv file.');
     document.getElementById('add-file').disabled=!field.hidden;
-    message.textContent=field.hidden?'TXT ready: one accession per line.':'Choose CSV column containing accession IDs.';message.className='';
-  }catch(error){fileData=undefined;message.textContent=error.message;message.className='error';}
+    fileMessage.textContent=field.hidden?'TXT ready: one accession per line.':'Choose CSV column containing accession IDs.';
+  }catch(error){fileData=undefined;fileMessage.textContent=error.message;fileMessage.className='error';}
 });
 document.getElementById('accession-column').addEventListener('change',event=>{document.getElementById('add-file').disabled=!event.target.value;});
 document.getElementById('add-file').addEventListener('click',async()=>{
   if(!fileData)return;
   const column=document.getElementById('accession-column');
   const payload={...fileData};if(!document.getElementById('column-field').hidden)payload.column=Number(column.value);
+  fileMessage.textContent='Looking for accessions in file…';fileMessage.className='';
   try{
     const response=await request(urls.file,payload),data=await response.json();if(!response.ok)throw Error(data.error);
     selected.clear();loaded.clear();opened.clear();slideDrafts.clear();
@@ -247,9 +251,9 @@ document.getElementById('add-file').addEventListener('click',async()=>{
     invalidatePreview();
     catalog={accessions:data.accessions,slides:data.slides,versions:data.versions};
     searchOffset=0;document.getElementById('load-more').hidden=true;
-    render();checkSync();
-    message.textContent=`Found ${data.found}/${data.requested} accessions in ${fileData.name}. All matched accessions are selected.${data.missing.length?` Missing: ${data.missing.slice(0,5).join(', ')}${data.missing.length>5?'…':''}`:''}`;message.className='';
-  }catch(error){message.textContent=error.message;message.className='error';}
+    setReady(false);render();checkSync();
+    fileMessage.textContent=`Found ${data.found}/${data.requested} accessions in ${fileData.name}. All matched accessions are selected.${data.missing.length?` Missing: ${data.missing.slice(0,5).join(', ')}${data.missing.length>5?'…':''}`:''}`;
+  }catch(error){fileMessage.textContent=error.message;fileMessage.className='error';}
 });
 function showPreview(data){
   const rows=document.getElementById('preview-rows');rows.replaceChildren();

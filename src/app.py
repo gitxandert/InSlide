@@ -6875,6 +6875,11 @@ def accessions_search():
     if offset < 0:
         return jsonify({"error": "Invalid page."}), 400
     matches = batch_catalog.search_accessions(Config.INSTANCE_DIR, term, limit=201, offset=offset)
+    if term and not matches and offset == 0:
+        _tq_prepare_catalog()
+        matches = batch_catalog.search_accessions(
+            Config.INSTANCE_DIR, term, limit=201, offset=offset
+        )
     result = _accession_search_result(matches[:200])
     result.update({"has_more": len(matches) > 200, "next_offset": offset + min(len(matches), 200)})
     response = jsonify(result)

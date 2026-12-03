@@ -475,6 +475,19 @@ class TQTransferTests(unittest.TestCase):
             "name": "bad.csv", "text": 'ID\n"unterminated', "column": 0,
         }).status_code)
 
+    def test_accession_search_refreshes_stale_transfer_catalog_after_miss(self):
+        self.catalog()
+        with app_module.batch_catalog.connection(app_module.Config.INSTANCE_DIR) as connection:
+            connection.execute("DELETE FROM transfer_slides")
+            connection.execute(
+                "UPDATE catalog_metadata SET value='' WHERE key='transfer_signature'"
+            )
+
+        search = self.client.get("/accessions/search?q=NP25-100").get_json()
+
+        self.assertEqual(["np25-100"], [row["accession_key"] for row in search["accessions"]])
+        self.assertEqual(2, len(search["slides"]))
+
     def test_accession_editor_job_survives_page_navigation(self):
         self.catalog()
         search = self.client.get("/accessions/search?q=NP25-100").get_json()
