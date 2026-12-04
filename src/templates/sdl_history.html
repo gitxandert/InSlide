@@ -1,18 +1,100 @@
-<!doctype html><html><head><meta charset="utf-8"><title>Digitization history</title></head><body>
-<h1>Digitization history: {{ accession }}</h1>
-<p><a href="{{ url_for('sdl') }}">Back to SDL</a></p>
-<h2>Slides</h2>
-{% for slide in data.slides %}
-<section>
-  <h3>{{ slide.relative_path }} — {{ slide.original_path }}</h3>
-  <p>Status: {{ slide.disposition|replace('_', ' ')|title }} · Label-Check: {{ 'Yes' if slide.validity == 'ready' else 'No' }} · QC: {{ 'Yes' if slide.qc_complete else 'No' }} · Renamed: {{ 'Yes' if slide.renamed_complete else 'No' }} · CoPath job: {{ slide.history_status }}</p>
-  {% if slide.disposition == 'duplicate' %}<p>Duplicate of {{ slide.duplicate_of_path }} ({{ slide.source_size }} bytes); conflicting name: {{ slide.conflict_name }}</p>{% endif %}
-  <pre>{{ slide.extracted_fields }}</pre>
-  {% for label, url in slide.images %}<p>{{ label }} image: <a href="{{ url }}">Open</a></p>{% endfor %}
-  {% if slide.copath_path %}<p>CoPath source: {{ slide.copath_path }}</p>{% endif %}
-  {% if slide.copath_data %}<pre>{{ slide.copath_data }}</pre>{% endif %}
-</section>
-{% else %}<p>No cataloged slides for this accession.</p>{% endfor %}
-<h2>CoPath source files</h2>
-{% for path in data.copath_sources %}<p>{{ path }}</p>{% else %}<p>No CoPath records.</p>{% endfor %}
-</body></html>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Digitization History — {{ accession }}</title>
+    <style nonce="{{ csp_nonce() }}">
+        :root { --primary: #007bff; --primary-dark: #0056b3; --border: #dee2e6; --text: #343a40; --muted: #6c757d; }
+        * { box-sizing: border-box; }
+        body { min-height: 100vh; margin: 0; background: #f8f9fa; color: var(--text); font-family: system-ui, sans-serif; }
+        .header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px; padding: 15px 30px; background: linear-gradient(90deg, var(--primary), var(--primary-dark)); color: white; box-shadow: 0 4px 10px rgba(0,0,0,.08); }
+        .header h1 { margin: 0; font-size: 1.6rem; }
+        .header a { padding: 6px 12px; border-radius: 5px; background: rgba(255,255,255,.08); color: white; font-weight: 500; text-decoration: none; }
+        .header a:hover { background: rgba(255,255,255,.15); }
+        main { padding: 32px 0 50px; }
+        .intro { margin-bottom: 24px; }
+        .intro h2 { margin: 0 0 6px; overflow-wrap: anywhere; }
+        .intro p, .empty { margin: 0; color: var(--muted); }
+        .card { margin-bottom: 24px; padding: 24px; border: 1px solid var(--border); border-radius: 12px; background: white; box-shadow: 0 6px 16px rgba(0,0,0,.08); }
+        .card h3 { margin: 0 0 16px; overflow-wrap: anywhere; }
+        .slide-path, .source-list { overflow-wrap: anywhere; }
+        .slide-path { color: var(--muted); }
+        .status-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; padding: 0; list-style: none; }
+        .status-list li { padding: 6px 10px; border-radius: 6px; background: #e9ecef; font-size: .9rem; }
+        .status-list strong { margin-left: 4px; }
+        .detail { margin: 12px 0; overflow-wrap: anywhere; }
+        .image-links { display: flex; flex-wrap: wrap; gap: 12px; margin: 16px 0; }
+        a { color: var(--primary-dark); }
+        details { margin-top: 16px; }
+        summary { color: var(--primary-dark); cursor: pointer; font-weight: 600; }
+        pre { max-height: 360px; overflow: auto; padding: 16px; border: 1px solid var(--border); border-radius: 8px; background: #f8f9fa; white-space: pre-wrap; overflow-wrap: anywhere; }
+        .source-list { margin: 0; padding-left: 20px; }
+        .source-list li + li { margin-top: 8px; }
+        .flash-messages { margin: 0 0 20px; padding: 0; list-style: none; }
+        .flash-messages li { margin-bottom: 10px; padding: 12px 15px; border: 1px solid var(--border); border-radius: 8px; background: white; }
+        .flash-messages .success { background: #e8f5e9; border-color: #4caf50; }
+        .flash-messages .error { background: #ffebee; border-color: #f44336; }
+        .flash-messages .warning { background: #fffde7; border-color: #ffeb3b; }
+        .flash-messages .info { background: #e0f7fa; border-color: #00acc1; }
+        @media (max-width: 650px) { .header { padding: 15px 20px; } main { padding-top: 24px; } .card { padding: 18px; } }
+    </style>
+</head>
+<body>
+{% include '_app_sidebar.html' %}
+    <header class="header">
+        <h1>Digitization History</h1>
+        <a href="{{ url_for('sdl') }}">Back to Slide Digitization Log</a>
+    </header>
+    <main>
+        {% if messages %}
+            <ul class="flash-messages">
+                {% for message in messages %}<li class="{{ message.category }}">{{ message.message }}</li>{% endfor %}
+            </ul>
+        {% endif %}
+        <div class="intro">
+            <h2>{{ accession }}</h2>
+            <p>Slides and source records for this accession.</p>
+        </div>
+
+        <section aria-labelledby="slides-heading">
+            <h2 id="slides-heading">Slides</h2>
+            {% for slide in data.slides %}
+                <article class="card">
+                    <h3>{{ slide.relative_path }}</h3>
+                    <p class="slide-path">{{ slide.original_path }}</p>
+                    <ul class="status-list">
+                        <li>Status <strong>{{ slide.disposition|replace('_', ' ')|title }}</strong></li>
+                        <li>Label-Check <strong>{{ 'Yes' if slide.validity == 'ready' else 'No' }}</strong></li>
+                        <li>QC <strong>{{ 'Yes' if slide.qc_complete else 'No' }}</strong></li>
+                        <li>Renamed <strong>{{ 'Yes' if slide.renamed_complete else 'No' }}</strong></li>
+                        <li>CoPath job <strong>{{ slide.history_status|replace('_', ' ')|title }}</strong></li>
+                    </ul>
+                    {% if slide.disposition == 'duplicate' %}
+                        <p class="detail">Duplicate of {{ slide.duplicate_of_path }} ({{ slide.source_size }} bytes); conflicting name: {{ slide.conflict_name }}</p>
+                    {% endif %}
+                    {% if slide.images %}
+                        <div class="image-links">
+                            {% for label, url in slide.images %}<a href="{{ url }}">Open {{ label|lower }} image</a>{% endfor %}
+                        </div>
+                    {% endif %}
+                    {% if slide.copath_path %}<p class="detail">CoPath source: <span class="slide-path">{{ slide.copath_path }}</span></p>{% endif %}
+                    <details><summary>Extracted fields</summary><pre>{{ slide.extracted_fields|tojson(indent=2) }}</pre></details>
+                    {% if slide.copath_data %}<details><summary>CoPath data</summary><pre>{{ slide.copath_data|tojson(indent=2) }}</pre></details>{% endif %}
+                </article>
+            {% else %}
+                <div class="card empty">No cataloged slides for this accession.</div>
+            {% endfor %}
+        </section>
+
+        <section class="card" aria-labelledby="sources-heading">
+            <h2 id="sources-heading">CoPath source files</h2>
+            {% if data.copath_sources %}
+                <ul class="source-list">{% for path in data.copath_sources %}<li>{{ path }}</li>{% endfor %}</ul>
+            {% else %}
+                <p class="empty">No CoPath records.</p>
+            {% endif %}
+        </section>
+    </main>
+</body>
+</html>
