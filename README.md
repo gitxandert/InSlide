@@ -272,8 +272,8 @@ images. Staged files use unique transfer and batch subdirectories beneath
 `<IMAGE_STAGING_HOST>\<destination directory>`. The first batch that reaches
 upload includes the transfer-wide metadata CSV, uploaded as
 `<destination directory>/metadata.csv` before that batch's slides. Later batches
-do not upload it again. It contains `accession_id,organ,pid,filename`, with one
-row per selected slide. The transfer review page
+do not upload it again. It uses the accession page's metadata export columns and
+values, with one row per selected slide. The transfer review page
 also offers an unchecked **Include CoPath data** option. When selected, the
 transfer uploads `<destination directory>/copath_data.csv` after `metadata.csv`
 and before the slides. It contains one full stored CoPath row per selected

@@ -232,6 +232,8 @@ class TQTransferTests(unittest.TestCase):
         self.assertIn(b"Assign next available PID", page)
         self.assertIn(b"request(urls.preview,payload)", page)
         self.assertIn(b"selected.clear();loaded.clear();opened.clear();slideDrafts.clear()", page)
+        self.assertIn(b"if(!append&&term!==lastSearchTerm){invalidatePreview();lastSearchTerm=term;}", page)
+        self.assertEqual(1, page.count(b"selected.clear();loaded.clear();opened.clear();slideDrafts.clear()"))
         self.assertIn(b"catalog={accessions:data.accessions,slides:data.slides,versions:data.versions}", page)
         self.assertIn(b'id="toggle-all"', page)
         self.assertIn(b"Unselect all returned", page)
@@ -487,6 +489,22 @@ class TQTransferTests(unittest.TestCase):
 
         self.assertEqual(["np25-100"], [row["accession_key"] for row in search["accessions"]])
         self.assertEqual(2, len(search["slides"]))
+
+    def test_accession_search_keeps_partial_matches_after_exact_match(self):
+        self.catalog()
+        with app_module.batch_catalog.connection(app_module.Config.INSTANCE_DIR) as connection:
+            connection.execute(
+                "UPDATE transfer_slides SET accession=?, accession_key=? WHERE source_row=1",
+                ("NP25-1000", "np25-1000"),
+            )
+
+        search = self.client.get("/accessions/search?q=NP25-100").get_json()
+        self.assertEqual(["np25-100", "np25-1000"],
+                         [row["accession_key"] for row in search["accessions"]])
+        second = app_module.batch_catalog.search_accessions(
+            app_module.Config.INSTANCE_DIR, "NP25-100", limit=1, offset=1
+        )
+        self.assertEqual("np25-1000", second[0]["accession_key"])
 
     def test_accession_editor_job_survives_page_navigation(self):
         self.catalog()
@@ -1780,22 +1798,15 @@ class TQTransferTests(unittest.TestCase):
         try:
             with metadata_path.open("r", newline="", encoding="utf-8") as handle:
                 reader = csv.DictReader(handle)
-                self.assertEqual(
-                    ["accession_id", "organ", "pid", "filename"],
-                    reader.fieldnames,
-                )
-                self.assertEqual(
-                    [
-                        {
-                            "accession_id": slide["accession"],
-                            "pid": slide["pid"],
-                            "organ": slide["organ"],
-                            "filename": slide["destination_name"],
-                        }
-                        for slide in slides
-                    ],
-                    list(reader),
-                )
+                self.assertEqual(list(app_module.ACCESSION_METADATA_FIELDS), reader.fieldnames)
+                rows = list(reader)
+                self.assertEqual(len(slides), len(rows))
+                self.assertEqual(["2", "2", "1"],
+                                 [row["accession_slide_count"] for row in rows])
+                self.assertEqual(["one.svs", "two.svs", "three.svs"],
+                                 [row["original_filename"] for row in rows])
+                self.assertEqual([slide["destination_name"] for slide in slides],
+                                 [row["destination_name"] for row in rows])
             with manifest_path.open("r", newline="", encoding="utf-8") as handle:
                 manifest = list(csv.DictReader(handle))
             self.assertEqual(len(slides) + 1, len(manifest))
@@ -1817,6 +1828,19 @@ class TQTransferTests(unittest.TestCase):
         finally:
             metadata_path.unlink(missing_ok=True)
             manifest_path.unlink(missing_ok=True)
+
+    def test_transfer_metadata_matches_accession_export(self):
+        slides = [dict(slide) for slide in self.catalog()]
+        key = renaming.accession_key(slides[0]["accession"])
+        metadata_path = app_module._tq_write_metadata_csv(slides)
+        try:
+            export = self.client.post(
+                "/accessions/export/metadata", json={"accession_keys": [key]}
+            )
+            self.assertEqual(200, export.status_code)
+            self.assertEqual(export.data, metadata_path.read_bytes())
+        finally:
+            metadata_path.unlink(missing_ok=True)
 
     def test_metadata_csv_rejects_missing_slide_fields(self):
         slides = [dict(slide) for slide in self.catalog()]
@@ -2376,17 +2400,11 @@ class TQTransferTests(unittest.TestCase):
         manifest_row = captured["manifest"][1]
         self.assertEqual(slide["staged_path"], manifest_row["original_path"])
         self.assertEqual("StudyA/BRAIN/AAAAAA", manifest_row["destination_dir"])
-        self.assertEqual(
-            [
-                {
-                    "accession_id": "NP25-100",
-                    "pid": "AAAAAA",
-                    "organ": "BRAIN",
-                    "filename": slide["destination_name"],
-                }
-            ],
-            captured["metadata"],
-        )
+        self.assertEqual(1, len(captured["metadata"]))
+        self.assertEqual("NP25-100", captured["metadata"][0]["accession"])
+        self.assertEqual("1", captured["metadata"][0]["accession_slide_count"])
+        self.assertEqual(slide["destination_name"],
+                         captured["metadata"][0]["destination_name"])
         self.assertEqual("succeeded", job.status)
         self.assertTrue(Path(slide["staged_path"]).exists())
         self.assertFalse(job.metadata_path.exists())

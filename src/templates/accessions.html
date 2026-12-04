@@ -106,6 +106,7 @@ let lastSyncedJob='';
 let pendingEdit=null;
 let timer;
 let searchOffset=0;
+let lastSearchTerm='';
 let searchSequence=0;
 let syncSequence=0;
 let jobSequence=0;
@@ -197,8 +198,10 @@ function render(){
   }
 }
 async function search(append=false){
+  const term=document.getElementById('search').value;
+  if(!append&&term!==lastSearchTerm){invalidatePreview();lastSearchTerm=term;}
   const sequence=++searchSequence;
-  try{const response=await fetch(`${urls.search}?q=${encodeURIComponent(document.getElementById('search').value)}&offset=${append?searchOffset:0}`);const data=await response.json();if(sequence!==searchSequence)return;if(!response.ok)throw Error(data.error);
+  try{const response=await fetch(`${urls.search}?q=${encodeURIComponent(term)}&offset=${append?searchOffset:0}`);const data=await response.json();if(sequence!==searchSequence)return;if(!response.ok)throw Error(data.error);
     const newKeys=new Set(data.accessions.map(item=>item.accession_key)),newSlides=new Set(data.slides.map(slide=>slide.id));
     const pinned=catalog.accessions.filter(item=>(append||selected.has(item.accession_key)||loaded.has(item.accession_key))&&!newKeys.has(item.accession_key));
     const pinnedKeys=new Set(pinned.map(item=>item.accession_key));

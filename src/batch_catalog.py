@@ -1612,8 +1612,10 @@ class BatchCatalog:
                           COUNT(*) AS slide_count
                    FROM transfer_slides s JOIN batches b ON b.id=s.batch_id
                    WHERE b.validity='ready' AND instr(lower(s.accession),lower(?))>0
-                   GROUP BY s.accession_key ORDER BY accession LIMIT ? OFFSET ?""",
-                (term, limit, offset),
+                   GROUP BY s.accession_key
+                   ORDER BY CASE WHEN s.accession_key=? THEN 0 ELSE 1 END, accession
+                   LIMIT ? OFFSET ?""",
+                (term, term.strip().casefold(), limit, offset),
             ).fetchall()
             return [dict(row) for row in rows]
 

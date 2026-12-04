@@ -3810,7 +3810,35 @@ TQ_LOG_FIELDS = (
     "digitization_date",
     "status",
 )
-TQ_METADATA_FIELDS = ("accession_id", "organ", "pid", "filename")
+ACCESSION_METADATA_FIELDS = (
+    "accession", "accession_slide_count", "batch_name", "organ", "pid",
+    "accession_date", "stain", "image_type", "samp_acq_type",
+    "block_number", "section_count", "disposition", "sdl_types",
+    "original_filename", "original_path", "destination_name",
+)
+
+
+def _accession_metadata_rows(slides: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    slide_counts = Counter(
+        renaming.accession_key(slide["accession"]) for slide in slides
+    )
+    return [
+        {
+            field: (
+                slide_counts[renaming.accession_key(slide["accession"])]
+                if field == "accession_slide_count"
+                else ", ".join(slide.get("sdl_types", []))
+                if field == "sdl_types"
+                else _tq_original_filename(slide["original_path"])
+                if field == "original_filename"
+                else slide.get(field, "")
+            )
+            for field in ACCESSION_METADATA_FIELDS
+        }
+        for slide in slides
+    ]
+
+
 _tq_state_lock = threading.Lock()
 _tq_config_lock = threading.Lock()
 _tq_catalog_lock = threading.Lock()
@@ -4738,27 +4766,20 @@ def _tq_write_metadata_csv(slides: List[Dict[str, str]]) -> Path:
         prefix="metadata-", suffix=".csv", dir=directory
     )
     path = Path(path_value)
-    rows = []
     try:
         for slide in slides:
-            row = {
-                "accession_id": slide.get("accession", "").strip(),
-                "organ": slide.get("organ", "").strip().upper(),
-                "pid": slide.get("pid", "").strip().upper(),
-                "filename": slide.get("destination_name", "").strip(),
-            }
-            if not all(row.values()):
+            if not all(str(slide.get(field, "")).strip() for field in
+                       ("accession", "organ", "pid", "destination_name")):
                 raise TQError(
                     "Transfer metadata requires an accession ID, PID, organ, and "
                     "filename for every slide."
                 )
-            rows.append(row)
 
         with os.fdopen(descriptor, "w", newline="", encoding="utf-8") as handle:
             descriptor = -1
-            writer = csv.DictWriter(handle, fieldnames=TQ_METADATA_FIELDS)
+            writer = csv.DictWriter(handle, fieldnames=ACCESSION_METADATA_FIELDS)
             writer.writeheader()
-            writer.writerows(rows)
+            writer.writerows(_accession_metadata_rows(slides))
             handle.flush()
             os.fsync(handle.fileno())
     except Exception:
@@ -7485,17 +7506,8 @@ def accessions_export(kind: str):
     if {renaming.accession_key(slide["accession"]) for slide in slides} != set(keys):
         return jsonify({"error": "Selected accessions are unavailable. Search again."}), 409
     if kind == "metadata":
-        fields = ("accession", "accession_slide_count", "batch_name", "organ", "pid", "accession_date",
-                  "stain", "image_type", "samp_acq_type", "block_number",
-                  "section_count", "disposition", "sdl_types", "original_filename",
-                  "original_path", "destination_name")
-        slide_counts = Counter(
-            renaming.accession_key(slide["accession"]) for slide in slides
-        )
-        rows = [{field: ", ".join(slide[field]) if field == "sdl_types"
-                 else slide_counts[renaming.accession_key(slide["accession"])]
-                 if field == "accession_slide_count"
-                 else slide.get(field, "") for field in fields} for slide in slides]
+        fields = ACCESSION_METADATA_FIELDS
+        rows = _accession_metadata_rows(slides)
     else:
         reports = batch_catalog.copath_reports(Config.INSTANCE_DIR, keys)
         roots = {row["public_id"]: Path(Config.INSLIDE_BATCHES) / row["relative_path"]
