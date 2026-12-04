@@ -1606,16 +1606,19 @@ class BatchCatalog:
         self, instance_dir: str | Path, term: str = "", limit: int = 200,
         offset: int = 0,
     ) -> list[dict]:
+        key = term.strip().casefold()
+        exact_filter = " AND s.accession_key=?" if key else ""
+        parameters = (key, limit, offset) if key else (limit, offset)
         with self.connection(instance_dir) as connection:
             rows = connection.execute(
-                """SELECT s.accession_key, MIN(s.accession) AS accession,
+                f"""SELECT s.accession_key, MIN(s.accession) AS accession,
                           COUNT(*) AS slide_count
                    FROM transfer_slides s JOIN batches b ON b.id=s.batch_id
-                   WHERE b.validity='ready' AND instr(lower(s.accession),lower(?))>0
+                   WHERE b.validity='ready'{exact_filter}
                    GROUP BY s.accession_key
-                   ORDER BY CASE WHEN s.accession_key=? THEN 0 ELSE 1 END, accession
+                   ORDER BY accession
                    LIMIT ? OFFSET ?""",
-                (term, term.strip().casefold(), limit, offset),
+                parameters,
             ).fetchall()
             return [dict(row) for row in rows]
 

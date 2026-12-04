@@ -490,7 +490,7 @@ class TQTransferTests(unittest.TestCase):
         self.assertEqual(["np25-100"], [row["accession_key"] for row in search["accessions"]])
         self.assertEqual(2, len(search["slides"]))
 
-    def test_accession_search_keeps_partial_matches_after_exact_match(self):
+    def test_accession_search_matches_only_exact_key(self):
         self.catalog()
         with app_module.batch_catalog.connection(app_module.Config.INSTANCE_DIR) as connection:
             connection.execute(
@@ -499,12 +499,71 @@ class TQTransferTests(unittest.TestCase):
             )
 
         search = self.client.get("/accessions/search?q=NP25-100").get_json()
-        self.assertEqual(["np25-100", "np25-1000"],
+        self.assertEqual(["np25-100"],
                          [row["accession_key"] for row in search["accessions"]])
+        self.assertEqual([], self.client.get("/accessions/search?q=NP25-10").get_json()["accessions"])
+        self.assertEqual([], self.client.get("/accessions/search?q=25-100").get_json()["accessions"])
         second = app_module.batch_catalog.search_accessions(
             app_module.Config.INSTANCE_DIR, "NP25-100", limit=1, offset=1
         )
-        self.assertEqual("np25-1000", second[0]["accession_key"])
+        self.assertEqual([], second)
+        with mock.patch.object(app_module, "_tq_prepare_catalog") as prepare:
+            self.client.get("/accessions/search?q=MISSING")
+            prepare.assert_not_called()
+
+    def test_accession_editor_renames_accession_and_sdl_rows(self):
+        self.catalog()
+        page = self.client.get("/accessions").data
+        self.assertIn(b'data-field="AccessionID"', page)
+        self.assertNotIn(b'<option value="AccessionID">', page)
+        search = self.client.get("/accessions/search?q=NP25-100").get_json()
+        edit = {"accession_keys": ["np25-100"], "versions": search["versions"],
+                "changes": {"AccessionID": "NP25-101"}}
+        preview = self.client.post("/accessions/preview", json=edit)
+        self.assertEqual(200, preview.status_code, preview.get_json())
+        self.assertEqual(2, preview.get_json()["changed_slides"])
+        self.assertEqual("NP25-100", preview.get_json()["slides"][0]["before"]["AccessionID"])
+        self.assertEqual("NP25-101", preview.get_json()["slides"][0]["after"]["AccessionID"])
+        self.assertEqual(202, self.client.post("/accessions/update", json=edit).status_code)
+        job = self.wait_for_accession_catalog()
+        self.assertEqual({"np25-100": "np25-101"}, job["renamed"])
+        self.assertEqual([], self.client.get("/accessions/search?q=NP25-100").get_json()["accessions"])
+        renamed = self.client.get("/accessions/search?q=NP25-101").get_json()
+        self.assertEqual(2, len(renamed["slides"]))
+        workbook = load_workbook(self.sdl_path)
+        try:
+            self.assertEqual("NP25-101", workbook.active.cell(2, app_module.SDL_HEADERS.index("Accession ID") + 1).value)
+        finally:
+            workbook.close()
+
+    def test_accession_editor_rejects_rename_to_existing_accession(self):
+        self.catalog()
+        batch_id = app_module.batch_catalog.list_batches(app_module.Config.INSTANCE_DIR)[0]["public_id"]
+        fields, rows, _ = app_module._load_batch_document(batch_id, "name_mapping")
+        rows[1]["AccessionID"] = "NP25-101"
+        app_module._replace_batch_document(batch_id, "name_mapping", fields, rows)
+        app_module._tq_prepare_catalog()
+        search = self.client.get("/accessions/search?q=NP25-100").get_json()
+        edit = {"accession_keys": ["np25-100"], "versions": search["versions"],
+                "changes": {"AccessionID": "NP25-101"}}
+        self.assertEqual(400, self.client.post("/accessions/preview", json=edit).status_code)
+        edit["accession_keys"] = ["np25-100", "np25-101"]
+        self.assertEqual(400, self.client.post("/accessions/preview", json=edit).status_code)
+
+    def test_accession_editor_rejects_sdl_only_name_collision(self):
+        self.catalog()
+        workbook = load_workbook(self.sdl_path)
+        worksheet = workbook.active
+        worksheet.cell(3, app_module.SDL_HEADERS.index("Accession ID") + 1).value = "NP25-101"
+        workbook.save(self.sdl_path)
+        workbook.close()
+        app_module._tq_prepare_catalog()
+        search = self.client.get("/accessions/search?q=NP25-100").get_json()
+        edit = {"accession_keys": ["np25-100"], "versions": search["versions"],
+                "changes": {"AccessionID": "NP25-101"}}
+        preview = self.client.post("/accessions/preview", json=edit)
+        self.assertEqual(409, preview.status_code)
+        self.assertIn("Slide Digitization Log", preview.get_json()["error"])
 
     def test_accession_editor_job_survives_page_navigation(self):
         self.catalog()

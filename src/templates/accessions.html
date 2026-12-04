@@ -51,7 +51,7 @@
                 <p id="loaded-count" class="muted">Load a TXT or CSV file to use this action.</p>
                 <div class="fields">
                     <label for="bulk-field">Field
-                        <select id="bulk-field">{% for field in fields %}<option value="{{ field }}">{{ field }}</option>{% endfor %}</select>
+                        <select id="bulk-field">{% for field in fields if field != 'AccessionID' %}<option value="{{ field }}">{{ field }}</option>{% endfor %}</select>
                     </label>
                     <label for="bulk-value">Value
                         <input id="bulk-value" maxlength="200" placeholder="e.g. BREAST">
@@ -61,10 +61,10 @@
             </section>
             <section>
                 <h2>Change values</h2>
-                <p class="muted">Fill fields for selected accessions, or stage slide fields below. Preview shows value changes immediately. Save updates the catalog first. Type and Organ then sync to matching Slide Digitization Log rows in the background.</p>
+                <p class="muted">Select one accession to change its ID. Fill other fields for selected accessions, or stage slide fields below. Preview shows value changes immediately. Save updates the catalog first. Type, Organ, and Accession ID then sync to matching Slide Digitization Log rows in the background.</p>
                 <div class="fields">
                     {% for field in fields %}
-                    <label>{{ field }}
+                    <label>{{ 'Accession ID' if field == 'AccessionID' else field }}
                         {% if field == 'Organ' %}<select data-field="{{ field }}"><option value="">Keep current</option>{% for value in organs %}<option>{{ value }}</option>{% endfor %}</select>
                         {% elif field == 'ImageType' %}<select data-field="{{ field }}"><option value="">Keep current</option>{% for value in image_types %}<option>{{ value }}</option>{% endfor %}</select>
                         {% elif field == 'SampAcqType' %}<select data-field="{{ field }}"><option value="">Keep current</option>{% for value in sample_types %}<option>{{ value }}</option>{% endfor %}</select>
@@ -137,7 +137,15 @@ async function pollJob(){
     jobBanner.classList.toggle('failed',['failed','interrupted','sdl_failed','file_failed'].includes(job.status));
     const finished=job.catalog_synced_at?new Date(job.catalog_synced_at).toLocaleString():'';
     jobBanner.textContent=jobBusy?`Catalog sync in progress. ${job.queued_count||0} queued. You can keep editing.`:job.status==='sdl_syncing'?`Catalog synced ${finished}. Slide Digitization Log syncing in background. Metadata export is ready.`:job.status==='files_syncing'?`Catalog synced ${finished}. ${job.pending_files} batch file(s) syncing in background. You can continue working.`:job.status==='complete'?`Catalog and background files synced ${finished}. You can continue working.`:job.status==='sdl_failed'?`${job.message} Metadata export uses saved catalog data.`:job.status==='file_failed'?`Catalog synced ${finished}. ${job.failed_files} batch file export(s) failed. You can continue working.`:job.message||'';
-    if(job.catalog_synced_at&&lastSyncedJob!==job.job_id){await refreshSelection();lastSyncedJob=job.job_id;}
+    if(job.catalog_synced_at&&lastSyncedJob!==job.job_id){
+      for(const [oldKey,newKey] of Object.entries(job.renamed||{})){
+        if(selected.delete(oldKey))selected.add(newKey);
+        if(loaded.delete(oldKey))loaded.add(newKey);
+        catalog.accessions=catalog.accessions.filter(item=>item.accession_key!==oldKey);
+        catalog.slides=catalog.slides.filter(slide=>slide.accession.trim().toLocaleLowerCase()!==oldKey);
+      }
+      await refreshSelection();lastSyncedJob=job.job_id;
+    }
     if(jobBusy)setReady(false);
     else if(selected.size)checkSync();
   }catch(error){if(sequence===jobSequence){jobBanner.hidden=false;jobBanner.classList.add('failed');jobBanner.textContent=`Could not check sync status: ${error.message}`;}}
@@ -162,6 +170,7 @@ function render(){
   document.getElementById('loaded-count').textContent=loaded.size?`${loaded.size} file accession(s) loaded. This changes all of them, including any unchecked in the list.`:'Load a TXT or CSV file to use this action.';
   document.getElementById('bulk-apply').disabled=!loaded.size||bulkBusy||saveBusy;
   document.getElementById('preview').disabled=!selected.size||bulkBusy||saveBusy;
+  document.querySelector('[data-field="AccessionID"]').disabled=selected.size!==1;
   document.getElementById('assign-next-pid').disabled=selected.size!==1||bulkBusy||saveBusy;
   document.getElementById('save').disabled=!pendingEdit||saveBusy;
   for(const accession of catalog.accessions.filter(item=>selected.has(item.accession_key))){
@@ -285,7 +294,7 @@ async function previewChanges(keys,changes,versions,includeDrafts=true,assignNex
 }
 document.querySelectorAll('[data-field],#bulk-field,#bulk-value').forEach(input=>input.addEventListener('input',invalidatePreview));
 document.getElementById('preview').addEventListener('click',async()=>{
-  const changes=Object.fromEntries([...document.querySelectorAll('[data-field]')].map(input=>[input.dataset.field,input.value.trim()]).filter(([,value])=>value));
+  const changes=Object.fromEntries([...document.querySelectorAll('[data-field]:not(:disabled)')].map(input=>[input.dataset.field,input.value.trim()]).filter(([,value])=>value));
   if(!Object.keys(changes).length&&!catalog.slides.some(slide=>selected.has(slide.accession.trim().toLocaleLowerCase())&&slideDrafts.has(slide.id))){message.textContent='Fill or stage at least one field.';return;}
   try{await previewChanges([...selected],changes,{...catalog.versions});}
   catch(error){message.textContent=error.message;message.className='error';}

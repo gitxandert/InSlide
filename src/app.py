@@ -6848,7 +6848,7 @@ def admin_download_lifetime_statistics():
 
 
 ACCESSION_EDIT_FIELDS = (
-    "Organ", "PID", "AccessionDate", "Timepoint", "Stain", "ImageType",
+    "AccessionID", "Organ", "PID", "AccessionDate", "Timepoint", "Stain", "ImageType",
     "SampAcqType", "BlockNumber", "SectionCount", "Type",
 )
 
@@ -6896,7 +6896,8 @@ def accessions_search():
     if offset < 0:
         return jsonify({"error": "Invalid page."}), 400
     matches = batch_catalog.search_accessions(Config.INSTANCE_DIR, term, limit=201, offset=offset)
-    if term and not matches and offset == 0:
+    if (term and not matches and offset == 0
+            and not batch_catalog.get_metadata(Config.INSTANCE_DIR, "transfer_signature")):
         _tq_prepare_catalog()
         matches = batch_catalog.search_accessions(
             Config.INSTANCE_DIR, term, limit=201, offset=offset
@@ -6970,14 +6971,18 @@ def _accession_edit_plan(payload: Any) -> Dict[str, Any]:
     if any(field not in ACCESSION_EDIT_FIELDS or not isinstance(value, str)
            for field, value in changes.items()):
         raise ValueError("Invalid field or value.")
+    if "AccessionID" in changes and len(keys) != 1:
+        raise ValueError("Select one accession to change its ID.")
     if any(not isinstance(slide_id, str) or len(slide_id) > 200
            or not isinstance(fields, dict) or not fields
-           or any(field not in ACCESSION_EDIT_FIELDS or field in {"Type", "Organ"}
+           or any(field not in ACCESSION_EDIT_FIELDS or field in {"Type", "Organ", "AccessionID"}
                   or not isinstance(value, str) or not value.strip() or len(value) > 200
                   for field, value in fields.items())
            for slide_id, fields in slide_changes.items()):
         raise ValueError("Invalid slide changes.")
     changes = {field: value.strip().upper() for field, value in changes.items()}
+    if "AccessionID" in changes and not changes["AccessionID"]:
+        raise ValueError("Accession ID is required.")
     slide_changes = {slide_id: {field: value.strip().upper() for field, value in fields.items()}
                      for slide_id, fields in slide_changes.items()}
     slide_type = changes.pop("Type", None)
@@ -6986,6 +6991,11 @@ def _accession_edit_plan(payload: Any) -> Dict[str, Any]:
     ):
         raise ValueError("Value is too long.")
     selected = set(keys)
+    new_key = renaming.accession_key(changes.get("AccessionID"))
+    if new_key and new_key not in selected and batch_catalog.accessions_by_keys(
+        Config.INSTANCE_DIR, [new_key]
+    ):
+        raise ValueError("Accession ID already exists.")
     sync = _accession_sync_payload(keys, include_slides=True)
     if not sync["ready"]:
         raise renaming.RenamingError("Catalog is updating. Try preview again shortly.")
@@ -7045,7 +7055,7 @@ def _accession_edit_plan(payload: Any) -> Dict[str, Any]:
             before = original.get(row["OriginalPath"])
             if before is None:
                 continue
-            is_selected = renaming.row_accession_key(row) in selected
+            is_selected = renaming.row_accession_key(before) in selected
             if not is_selected and not any(
                 row.get(field) != before.get(field)
                 for field in ("NewName", "SectionCount", "Disposition", "ConflictName")
@@ -7056,7 +7066,7 @@ def _accession_edit_plan(payload: Any) -> Dict[str, Any]:
                 **changes,
                 **(slide_changes.get(slide["id"], {}) if slide else {}),
             }
-            pid = identity_pids.get(renaming.row_accession_key(row))
+            pid = identity_pids.get(renaming.row_accession_key(before))
             if pid:
                 row_changes["PID"] = pid
             old_values = {field: before.get(field, "") for field in row_changes}
@@ -7065,7 +7075,7 @@ def _accession_edit_plan(payload: Any) -> Dict[str, Any]:
                 old_values["Type"] = ", ".join(slide["sdl_types"]) if slide else ""
                 new_values["Type"] = slide_type
             preview.append({
-                "accession": row["AccessionID"],
+                "accession": before["AccessionID"],
                 "batch": slide["batch_name"] if slide else batch_id,
                 "original_filename": _tq_original_filename(row["OriginalPath"]),
                 "before": old_values, "after": new_values,
@@ -7075,6 +7085,8 @@ def _accession_edit_plan(payload: Any) -> Dict[str, Any]:
     changed_slides = sum(item["before"] != item["after"] or
                          item["old_filename"] != item["new_filename"]
                          for item in preview)
+    if "AccessionID" in changes:
+        _accession_edit_sdl(selected, changes, slide_type, save=False)
     return {"selected": selected, "changes": changes, "slide_type": slide_type,
             "prepared": prepared, "preview": preview, "changed_slides": changed_slides,
             "identifier_organs": identifier_organs, "identity_pids": identity_pids,
@@ -7084,7 +7096,7 @@ def _accession_edit_plan(payload: Any) -> Dict[str, Any]:
 def _accession_edit_sdl(selected: set[str], changes: Dict[str, str],
                         slide_type: Optional[str], *, save: bool,
                         expected_state: Optional[Dict[str, Any]] = None) -> bool:
-    if slide_type is None and ("Organ" not in changes or
+    if slide_type is None and (not {"Organ", "AccessionID"}.intersection(changes) or
                                not Path(Config.SDL_FILE_PATH).is_file()):
         return False
     with _sdl_workbook_lock:
@@ -7095,6 +7107,13 @@ def _accession_edit_sdl(selected: set[str], changes: Dict[str, str],
         try:
             headers = _sdl_header_columns(worksheet)
             sdl_rows = _read_sdl_rows(worksheet)
+            if "AccessionID" in changes:
+                target = renaming.accession_key(changes["AccessionID"])
+                if target not in selected and any(
+                    renaming.accession_key(row["values"]["Accession ID"]) == target
+                    for row in sdl_rows
+                ):
+                    raise renaming.RenamingError("Accession ID already exists in Slide Digitization Log.")
             matched_keys = {renaming.accession_key(row["values"]["Accession ID"])
                             for row in sdl_rows
                             if renaming.accession_key(row["values"]["Accession ID"]) in selected}
@@ -7104,6 +7123,8 @@ def _accession_edit_sdl(selected: set[str], changes: Dict[str, str],
                 raise renaming.RenamingError(
                     f"{len(selected - matched_keys)} accession(s) lack Slide Digitization Log rows for Type edit.")
             for number in matching:
+                if "AccessionID" in changes:
+                    worksheet.cell(row=number, column=headers["Accession ID"]).value = changes["AccessionID"]
                 if slide_type is not None:
                     worksheet.cell(row=number, column=headers["Type"]).value = slide_type
                 if "Organ" in changes:
@@ -7170,8 +7191,12 @@ def _commit_accession_edit(payload: Dict[str, Any]) -> Dict[str, Any]:
                     )
                     saved_batches.append(batch_id)
                 signature = _tq_catalog_signature(batches)
+                current_keys = (
+                    {renaming.accession_key(plan["changes"]["AccessionID"])}
+                    if "AccessionID" in plan["changes"] else plan["selected"]
+                )
                 type_overrides = (
-                    {key: plan["slide_type"] for key in plan["selected"]}
+                    {key: plan["slide_type"] for key in current_keys}
                     if plan["slide_type"] is not None else None
                 )
                 warnings.extend(_tq_rebuild_catalog(
@@ -7185,7 +7210,7 @@ def _commit_accession_edit(payload: Dict[str, Any]) -> Dict[str, Any]:
                         warnings.append(warning)
                 _tq_cache_filter_options(warnings)
             _document_export_event.set()
-        sync_state = _accession_sync_payload(payload["accession_keys"], include_slides=False)
+        sync_state = _accession_sync_payload(list(current_keys), include_slides=False)
         if not sync_state["ready"]:
             raise DataSaveError("Changes saved, but catalog sync did not finish. Try again after background refresh.")
         pending_files = sync_state["pending_files"]
@@ -7193,13 +7218,17 @@ def _commit_accession_edit(payload: Dict[str, Any]) -> Dict[str, Any]:
         if pending_files:
             message += f" {pending_files} batch file(s) updating in the background."
         sdl_needed = plan["slide_type"] is not None or (
-            "Organ" in plan["changes"] and Path(Config.SDL_FILE_PATH).is_file()
+            bool({"Organ", "AccessionID"}.intersection(plan["changes"]))
+            and Path(Config.SDL_FILE_PATH).is_file()
         )
         return {
             "message": message,
             "pending_files": pending_files,
             "sdl_needed": sdl_needed,
             "selected": plan["selected"],
+            "accession_keys": list(current_keys),
+            "renamed": {next(iter(plan["selected"])): next(iter(current_keys))}
+                       if "AccessionID" in plan["changes"] else {},
             "changes": plan["changes"],
             "slide_type": plan["slide_type"],
         }
@@ -7268,6 +7297,8 @@ def _run_accession_edit_job(owner_id: str, job_id: str,
                                  if result["sdl_needed"] else result["message"]),
                         catalog_synced_at=_iso_utc(),
                         pending_files=result["pending_files"],
+                        accession_keys=result["accession_keys"],
+                        renamed=result["renamed"],
                     )
                     if not result["sdl_needed"] and not result["pending_files"]:
                         job["finished_at"] = _iso_utc()
@@ -7337,13 +7368,14 @@ def accessions_update():
                     or not all(isinstance(key, str) and 0 < len(key) <= 200 for key in keys)
                     or not isinstance(changes, dict) or not isinstance(slide_changes, dict)
                     or not (changes or slide_changes or assign_next_pid)
+                    or ("AccessionID" in changes and len(keys) != 1)
                     or not isinstance(assign_next_pid, bool)
                     or (assign_next_pid and (len(keys) != 1 or "PID" in changes or "Organ" in changes))
                     or any(field not in ACCESSION_EDIT_FIELDS or not isinstance(value, str)
                            or not value.strip() or len(value) > 200 for field, value in changes.items())
                     or any(not isinstance(slide_id, str) or len(slide_id) > 200
                            or not isinstance(fields, dict) or not fields
-                           or any(field not in ACCESSION_EDIT_FIELDS or field in {"Type", "Organ"}
+                           or any(field not in ACCESSION_EDIT_FIELDS or field in {"Type", "Organ", "AccessionID"}
                                   or not isinstance(value, str) or not value.strip() or len(value) > 200
                                   for field, value in fields.items())
                            for slide_id, fields in slide_changes.items())):
@@ -7418,7 +7450,7 @@ def accessions_job():
         response = {key: job.get(key) for key in
                     ("job_id", "status", "message", "started_at", "updated_at",
                      "catalog_synced_at", "sdl_synced_at", "finished_at",
-                     "pending_files", "failed_files")}
+                     "pending_files", "failed_files", "renamed")}
         response["queued_count"] = len(_accession_job_queues.get(owner_id, []))
         response["pending_keys"] = list(dict.fromkeys(
             (job.get("accession_keys", []) if job["status"] in {"queued", "catalog_syncing"} else [])
