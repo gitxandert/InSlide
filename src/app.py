@@ -6883,25 +6883,56 @@ def _accession_search_result(matches: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {"accessions": matches, "slides": slides, "versions": versions}
 
 
-@app.route("/accessions/search")
+def _accession_mrn_keys(values: Sequence[str]) -> Dict[str, List[str]]:
+    wanted = {value.strip().casefold() for value in values if value.strip()}
+    matches: Dict[str, List[str]] = {value: [] for value in wanted}
+    path = Path(Config.COPATH_CLONE) / "all_iuh_identifiers.csv"
+    if not wanted or not path.exists():
+        return matches
+    headers, rows = renaming.read_csv(path)
+    if not set(renaming.IDENTIFIER_FIELDS).issubset(headers):
+        raise renaming.RenamingError("all_iuh_identifiers.csv must contain AccessionID, Organ, MRN, PID")
+    for row in rows:
+        mrn = row["MRN"].strip().casefold()
+        if mrn in matches:
+            matches[mrn].append(renaming.row_accession_key(row))
+    return matches
+
+
+@app.route("/accessions/search", methods=["GET", "POST"])
 @login_required
 def accessions_search():
-    term = request.args.get("q", "").strip()
-    if len(term) > 200:
+    payload = request.get_json(silent=True) if request.method == "POST" else request.args
+    if (request.method == "POST" and
+            (not isinstance(payload, dict) or payload.get("kind") != "mrn")):
+        return jsonify({"error": "Invalid search."}), 400
+    term = payload.get("q", "")
+    if not isinstance(term, str) or len(term.strip()) > 200:
         return jsonify({"error": "Search is too long."}), 400
+    term = term.strip()
     try:
-        offset = int(request.args.get("offset", "0"))
-    except ValueError:
+        offset = int(payload.get("offset", 0))
+    except (TypeError, ValueError):
         return jsonify({"error": "Invalid page."}), 400
     if offset < 0:
         return jsonify({"error": "Invalid page."}), 400
-    matches = batch_catalog.search_accessions(Config.INSTANCE_DIR, term, limit=201, offset=offset)
+    try:
+        if request.method == "POST" and term:
+            keys = _accession_mrn_keys([term])[term.casefold()]
+            matches = batch_catalog.accessions_by_keys(Config.INSTANCE_DIR, keys)[offset:offset + 201]
+        else:
+            matches = batch_catalog.search_accessions(Config.INSTANCE_DIR, term, limit=201, offset=offset)
+    except renaming.RenamingError as exc:
+        return jsonify({"error": str(exc)}), 409
     if (term and not matches and offset == 0
             and not batch_catalog.get_metadata(Config.INSTANCE_DIR, "transfer_signature")):
         _tq_prepare_catalog()
-        matches = batch_catalog.search_accessions(
-            Config.INSTANCE_DIR, term, limit=201, offset=offset
-        )
+        if request.method == "POST":
+            matches = batch_catalog.accessions_by_keys(Config.INSTANCE_DIR, keys)[:201]
+        else:
+            matches = batch_catalog.search_accessions(
+                Config.INSTANCE_DIR, term, limit=201, offset=offset
+            )
     result = _accession_search_result(matches[:200])
     result.update({"has_more": len(matches) > 200, "next_offset": offset + min(len(matches), 200)})
     response = jsonify(result)
@@ -6913,8 +6944,11 @@ def accessions_search():
 @login_required
 def accessions_file():
     payload = request.get_json(silent=True)
-    if not isinstance(payload, dict) or set(payload) - {"name", "text", "column"}:
+    if not isinstance(payload, dict) or set(payload) - {"name", "text", "column", "kind"}:
         return jsonify({"error": "Invalid accession file."}), 400
+    kind = payload.get("kind", "accession")
+    if not isinstance(kind, str) or kind not in {"accession", "mrn"}:
+        return jsonify({"error": "Invalid search type."}), 400
     name, content = payload.get("name"), payload.get("text")
     if (not isinstance(name, str) or len(name) > 255
             or Path(name).suffix.casefold() not in {".txt", ".csv"}
@@ -6935,20 +6969,30 @@ def accessions_file():
         else:
             values = _tq_accession_lines(content)
         if any(len(value) > _TQ_MAX_ACCESSION_LENGTH for value in values):
-            raise ValueError("Accession IDs must not exceed 200 characters.")
-        keys = list(dict.fromkeys(renaming.accession_key(value) for value in values))
-        if not keys:
-            raise ValueError("No accession IDs found in file.")
+            raise ValueError("Values must not exceed 200 characters.")
+        requested = list(dict.fromkeys(value.casefold() for value in values))
+        if not requested:
+            raise ValueError("No values found in file.")
+        if kind == "mrn":
+            mrn_keys = _accession_mrn_keys(values)
+            keys = list(dict.fromkeys(key for value in requested for key in mrn_keys[value]))
+        else:
+            keys = requested
         matches = batch_catalog.accessions_by_keys(Config.INSTANCE_DIR, keys)
         found_keys = {row["accession_key"] for row in matches}
         result = _accession_search_result(matches)
-        result.update({"requested": len(keys), "found": len(matches),
-                       "missing": list(dict.fromkeys(value for value in values
-                                   if renaming.accession_key(value) not in found_keys))})
+        found_values = ({value for value in requested
+                         if found_keys.intersection(mrn_keys[value])}
+                        if kind == "mrn" else found_keys)
+        missing = list(dict.fromkeys(value for value in values
+                                      if value.casefold() not in found_values))
+        result.update({"requested": len(requested), "found": len(matches),
+                       "matched_values": len(found_values),
+                       "missing": missing})
         response = jsonify(result)
         response.headers["Cache-Control"] = "no-store"
         return response
-    except (csv.Error, ValueError) as exc:
+    except (csv.Error, ValueError, renaming.RenamingError) as exc:
         return jsonify({"error": str(exc)}), 400
 
 

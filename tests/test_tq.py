@@ -232,7 +232,10 @@ class TQTransferTests(unittest.TestCase):
         self.assertIn(b"Assign next available PID", page)
         self.assertIn(b"request(urls.preview,payload)", page)
         self.assertIn(b"selected.clear();loaded.clear();opened.clear();slideDrafts.clear()", page)
-        self.assertIn(b"if(!append&&term!==lastSearchTerm){invalidatePreview();lastSearchTerm=term;}", page)
+        self.assertIn(b"lastSearchTerm=`${kind}:${term}`", page)
+        self.assertIn(b'id="search-kind"', page)
+        self.assertIn(b'id="filter-selected"', page)
+        self.assertEqual(len(app_module.ACCESSION_EDIT_FIELDS), page.count(b'data-filter-field="'))
         self.assertEqual(1, page.count(b"selected.clear();loaded.clear();opened.clear();slideDrafts.clear()"))
         self.assertIn(b"catalog={accessions:data.accessions,slides:data.slides,versions:data.versions}", page)
         self.assertIn(b'id="toggle-all"', page)
@@ -476,6 +479,55 @@ class TQTransferTests(unittest.TestCase):
         self.assertEqual(400, self.client.post("/accessions/file", json={
             "name": "bad.csv", "text": 'ID\n"unterminated', "column": 0,
         }).status_code)
+
+    def test_accession_editor_searches_mrn_individually_and_from_file(self):
+        self.catalog()
+        with app_module.batch_catalog.connection(app_module.Config.INSTANCE_DIR) as connection:
+            connection.execute(
+                "UPDATE transfer_slides SET accession=?, accession_key=? WHERE source_row=1",
+                ("NP25-101", "np25-101"),
+            )
+        write_csv(
+            Path(app_module.Config.COPATH_CLONE) / "all_iuh_identifiers.csv",
+            renaming.IDENTIFIER_FIELDS,
+            [
+                {"AccessionID": "NP25-100", "Organ": "BRAIN", "MRN": "MRN1", "PID": "AAAAAA"},
+                {"AccessionID": "NP25-101", "Organ": "BRAIN", "MRN": "MRN1", "PID": "AAAAAA"},
+                {"AccessionID": "NP25-102", "Organ": "BRAIN", "MRN": "", "PID": "AAAAAC"},
+            ],
+        )
+        search = self.client.post("/accessions/search", json={"kind": "mrn", "q": "mrn1"})
+        self.assertEqual(200, search.status_code, search.get_json())
+        self.assertEqual(["np25-100", "np25-101"],
+                         [row["accession_key"] for row in search.get_json()["accessions"]])
+        self.assertEqual([], self.client.post("/accessions/search", json={
+            "kind": "mrn", "q": "MRN"
+        }).get_json()["accessions"])
+        self.assertEqual([], self.client.post("/accessions/search", json={
+            "kind": "mrn", "q": "MRN1", "offset": 2
+        }).get_json()["accessions"])
+        imported = self.client.post("/accessions/file", json={
+            "name": "mrns.txt", "text": "MRN1\nMISSING\nmrn1\n", "kind": "mrn",
+        }).get_json()
+        self.assertEqual((2, 1, 2),
+                         (imported["requested"], imported["matched_values"], imported["found"]))
+        self.assertEqual(["MISSING"], imported["missing"])
+        csv_import = self.client.post("/accessions/file", json={
+            "name": "mrns.csv", "text": "Other,MRN\nx,MRN1\ny,MISSING\n",
+            "column": 1, "kind": "mrn",
+        }).get_json()
+        self.assertEqual(2, csv_import["found"])
+        self.assertEqual(["MISSING"], csv_import["missing"])
+        write_csv(
+            Path(app_module.Config.COPATH_CLONE) / "all_iuh_identifiers.csv",
+            renaming.IDENTIFIER_FIELDS,
+            [{"AccessionID": "NP25-100", "Organ": "BRAIN", "MRN": "MRN1", "PID": "AAAAAA"},
+             {"AccessionID": "NP25-101", "Organ": "BRAIN", "MRN": "", "PID": "AAAAAB"}],
+        )
+        self.assertEqual(["np25-100"], [row["accession_key"] for row in
+                         self.client.post("/accessions/search", json={
+                             "kind": "mrn", "q": "MRN1"
+                         }).get_json()["accessions"]])
 
     def test_accession_search_refreshes_stale_transfer_catalog_after_miss(self):
         self.catalog()

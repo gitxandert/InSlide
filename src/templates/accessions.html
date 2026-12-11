@@ -12,6 +12,7 @@
         input,select,button{font:inherit} input,select{padding:8px;border:1px solid #aeb8c3;border-radius:5px;max-width:100%}
         button{padding:9px 13px;border:0;border-radius:5px;background:#007bff;color:white;cursor:pointer} button:disabled{opacity:.5;cursor:default}
         .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px} label{display:block;font-weight:bold}
+        .edit-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,500px),1fr));gap:18px}.edit-cards section{min-width:0}
         .fields label input,.fields label select{display:block;width:100%;box-sizing:border-box;margin-top:5px}
         .actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:16px;align-items:center}
         .list{max-height:55vh;overflow:auto;border:1px solid #dce2e8;border-radius:5px;margin-top:12px}
@@ -31,13 +32,15 @@
     <section id="job-banner" class="sync" role="status" aria-live="polite" hidden></section>
     <section>
             <h2>Find accessions</h2>
-            <label for="search">Accession ID</label>
+            <label for="search-kind">Search by</label>
+            <select id="search-kind"><option value="accession">Accession ID</option><option value="mrn">MRN</option></select>
+            <label for="search">Search value</label>
             <input id="search" type="search" autocomplete="off" placeholder="Type ID, or browse list" maxlength="200">
             <p id="search-message" class="muted" role="status"></p>
             <div class="actions"><label for="accession-file">Select from TXT or CSV
                 <input id="accession-file" type="file" accept=".txt,.csv,text/plain,text/csv">
             </label></div>
-            <label id="column-field" for="accession-column" hidden>CSV accession column
+            <label id="column-field" for="accession-column" hidden>CSV column
                 <select id="accession-column"><option value="">Choose a column</option></select>
             </label>
             <div class="actions"><button id="add-file" disabled>Add file accessions</button><span id="file-message" role="status" aria-live="polite"></span></div>
@@ -59,6 +62,7 @@
                 </div>
                 <div class="actions"><button id="bulk-apply" disabled>Preview field for all loaded</button></div>
             </section>
+        <div class="edit-cards">
             <section>
                 <h2>Change values</h2>
                 <p class="muted">Select one accession to change its ID. Fill other fields for selected accessions, or stage slide fields below. Preview shows value changes immediately. Save updates the catalog first. Type, Organ, and Accession ID then sync to matching Slide Digitization Log rows in the background.</p>
@@ -82,6 +86,22 @@
                 <div class="actions"><button id="metadata" disabled>Save metadata CSV</button><button id="copath" disabled>Save CoPath CSV</button></div>
                 <p class="muted">Metadata includes catalog values, original paths, and new filenames. CoPath data saves separately when available.</p>
             </section>
+            <section>
+                <h2>Filter accessions</h2>
+                <p class="muted">Keep selected accessions with at least one slide matching every filled field. Exact match, ignoring letter case.</p>
+                <div class="fields">
+                    {% for field in fields %}
+                    <label>{{ 'Accession ID' if field == 'AccessionID' else field }}
+                        {% if field == 'Organ' %}<select data-filter-field="{{ field }}"><option value="">Any</option>{% for value in organs %}<option>{{ value }}</option>{% endfor %}</select>
+                        {% elif field == 'ImageType' %}<select data-filter-field="{{ field }}"><option value="">Any</option>{% for value in image_types %}<option>{{ value }}</option>{% endfor %}</select>
+                        {% elif field == 'SampAcqType' %}<select data-filter-field="{{ field }}"><option value="">Any</option>{% for value in sample_types %}<option>{{ value }}</option>{% endfor %}</select>
+                        {% else %}<input data-filter-field="{{ field }}" maxlength="200" placeholder="Any value">{% endif %}
+                    </label>
+                    {% endfor %}
+                </div>
+                <div class="actions"><button id="filter-selected" disabled>Filter selected</button><span id="filter-message" role="status" aria-live="polite"></span></div>
+            </section>
+        </div>
         <section>
             <h2>Selected slides</h2>
             <p id="selection" class="muted">Select accessions from list.</p>
@@ -170,6 +190,7 @@ function render(){
   document.getElementById('loaded-count').textContent=loaded.size?`${loaded.size} file accession(s) loaded. This changes all of them, including any unchecked in the list.`:'Load a TXT or CSV file to use this action.';
   document.getElementById('bulk-apply').disabled=!loaded.size||bulkBusy||saveBusy;
   document.getElementById('preview').disabled=!selected.size||bulkBusy||saveBusy;
+  document.getElementById('filter-selected').disabled=!selected.size||saveBusy;
   document.querySelector('[data-field="AccessionID"]').disabled=selected.size!==1;
   document.getElementById('assign-next-pid').disabled=selected.size!==1||bulkBusy||saveBusy;
   document.getElementById('save').disabled=!pendingEdit||saveBusy;
@@ -208,9 +229,10 @@ function render(){
 }
 async function search(append=false){
   const term=document.getElementById('search').value;
-  if(!append&&term!==lastSearchTerm){invalidatePreview();lastSearchTerm=term;}
+  const kind=document.getElementById('search-kind').value;
+  if(!append&&`${kind}:${term}`!==lastSearchTerm){invalidatePreview();lastSearchTerm=`${kind}:${term}`;}
   const sequence=++searchSequence;
-  try{const response=await fetch(`${urls.search}?q=${encodeURIComponent(term)}&offset=${append?searchOffset:0}`);const data=await response.json();if(sequence!==searchSequence)return;if(!response.ok)throw Error(data.error);
+  try{const response=kind==='mrn'&&term.trim()?await request(urls.search,{kind,q:term,offset:append?searchOffset:0}):await fetch(`${urls.search}?q=${encodeURIComponent(kind==='mrn'?'':term)}&offset=${append?searchOffset:0}`);const data=await response.json();if(sequence!==searchSequence)return;if(!response.ok)throw Error(data.error);
     const newKeys=new Set(data.accessions.map(item=>item.accession_key)),newSlides=new Set(data.slides.map(slide=>slide.id));
     const pinned=catalog.accessions.filter(item=>(append||selected.has(item.accession_key)||loaded.has(item.accession_key))&&!newKeys.has(item.accession_key));
     const pinnedKeys=new Set(pinned.map(item=>item.accession_key));
@@ -229,6 +251,7 @@ async function checkSync(){
   catch(error){if(sequence===syncSequence){setReady(false);status.textContent=error.message;}}
 }
 document.getElementById('search').addEventListener('input',()=>{clearTimeout(timer);searchMessage.textContent='Searching…';searchMessage.className='muted';timer=setTimeout(search,250);});
+document.getElementById('search-kind').addEventListener('change',()=>{clearTimeout(timer);document.getElementById('accession-file').value='';fileData=undefined;document.getElementById('add-file').disabled=true;document.getElementById('column-field').hidden=true;fileMessage.textContent='';document.getElementById('search').placeholder=document.getElementById('search-kind').value==='mrn'?'Type exact MRN':'Type ID, or browse list';search();});
 document.getElementById('toggle-all').addEventListener('click',()=>{const keys=catalog.accessions.map(item=>item.accession_key),unselect=keys.length&&keys.every(key=>selected.has(key));for(const key of keys){if(unselect)selected.delete(key);else selected.add(key);}invalidatePreview();setReady(false);render();checkSync();});
 document.getElementById('load-more').addEventListener('click',()=>search(true));
 document.getElementById('accession-file').addEventListener('change',async event=>{
@@ -240,14 +263,14 @@ document.getElementById('accession-file').addEventListener('change',async event=
   const file=event.target.files[0];if(!file)return;
   try{
     fileMessage.textContent='Reading accession file…';
-    fileData={name:file.name,text:new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer())};
+    fileData={name:file.name,text:new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer()),kind:document.getElementById('search-kind').value};
     if(file.name.toLowerCase().endsWith('.csv')){
       const response=await request(urls.file,fileData),data=await response.json();if(!response.ok)throw Error(data.error);
       data.columns.forEach((name,index)=>column.add(new Option(`${index+1}: ${name||'(unnamed)'}`,String(index))));
       field.hidden=false;
     }else if(!file.name.toLowerCase().endsWith('.txt'))throw Error('Choose a .txt or .csv file.');
     document.getElementById('add-file').disabled=!field.hidden;
-    fileMessage.textContent=field.hidden?'TXT ready: one accession per line.':'Choose CSV column containing accession IDs.';
+    fileMessage.textContent=field.hidden?`TXT ready: one ${fileData.kind==='mrn'?'MRN':'accession'} per line.`:`Choose CSV column containing ${fileData.kind==='mrn'?'MRNs':'accession IDs'}.`;
   }catch(error){fileData=undefined;fileMessage.textContent=error.message;fileMessage.className='error';}
 });
 document.getElementById('accession-column').addEventListener('change',event=>{document.getElementById('add-file').disabled=!event.target.value;});
@@ -264,7 +287,7 @@ document.getElementById('add-file').addEventListener('click',async()=>{
     catalog={accessions:data.accessions,slides:data.slides,versions:data.versions};
     searchOffset=0;document.getElementById('load-more').hidden=true;
     setReady(false);render();checkSync();
-    fileMessage.textContent=`Found ${data.found}/${data.requested} accessions in ${fileData.name}. All matched accessions are selected.${data.missing.length?` Missing: ${data.missing.slice(0,5).join(', ')}${data.missing.length>5?'…':''}`:''}`;
+    fileMessage.textContent=fileData.kind==='mrn'?`Matched ${data.matched_values}/${data.requested} MRNs; selected ${data.found} accessions from ${fileData.name}.${data.missing.length?` Missing MRNs: ${data.missing.slice(0,5).join(', ')}${data.missing.length>5?'…':''}`:''}`:`Found ${data.found}/${data.requested} accessions in ${fileData.name}. All matched accessions are selected.${data.missing.length?` Missing: ${data.missing.slice(0,5).join(', ')}${data.missing.length>5?'…':''}`:''}`;
   }catch(error){fileMessage.textContent=error.message;fileMessage.className='error';}
 });
 function showPreview(data){
@@ -293,6 +316,19 @@ async function previewChanges(keys,changes,versions,includeDrafts=true,assignNex
   message.textContent=data.changed_slides?'Preview ready. Save will apply these validated changes.':'No values would change.';
 }
 document.querySelectorAll('[data-field],#bulk-field,#bulk-value').forEach(input=>input.addEventListener('input',invalidatePreview));
+const filterColumns={AccessionID:'accession',Organ:'organ',PID:'pid',AccessionDate:'accession_date',Timepoint:'timepoint',Stain:'stain',ImageType:'image_type',SampAcqType:'samp_acq_type',BlockNumber:'block_number',SectionCount:'section_count',Type:'sdl_types'};
+document.getElementById('filter-selected').addEventListener('click',()=>{
+  const filters=[...document.querySelectorAll('[data-filter-field]')].map(input=>[filterColumns[input.dataset.filterField],input.value.trim().toLocaleLowerCase()]).filter(([,value])=>value);
+  const note=document.getElementById('filter-message');
+  if(!filters.length){note.textContent='Fill at least one filter field.';return;}
+  const before=selected.size;
+  for(const key of [...selected]){
+    const matches=catalog.slides.some(slide=>slide.accession.trim().toLocaleLowerCase()===key&&filters.every(([field,value])=>field==='sdl_types'?slide.sdl_types.some(type=>type.toLocaleLowerCase()===value):String(slide[field]??'').trim().toLocaleLowerCase()===value));
+    if(!matches)selected.delete(key);
+  }
+  invalidatePreview();setReady(false);render();checkSync();
+  note.textContent=`${selected.size} of ${before} selected accessions match.`;
+});
 document.getElementById('preview').addEventListener('click',async()=>{
   const changes=Object.fromEntries([...document.querySelectorAll('[data-field]:not(:disabled)')].map(input=>[input.dataset.field,input.value.trim()]).filter(([,value])=>value));
   if(!Object.keys(changes).length&&!catalog.slides.some(slide=>selected.has(slide.accession.trim().toLocaleLowerCase())&&slideDrafts.has(slide.id))){message.textContent='Fill or stage at least one field.';return;}
