@@ -1,6 +1,7 @@
 import csv
 import io
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -2258,6 +2259,129 @@ class TQTransferTests(unittest.TestCase):
         self.assertTrue(overlap["staging_overlaps"])
         self.assertTrue(overlap["deidentification_overlaps"])
 
+    def test_locked_history_does_not_pause_transfer_and_coalesces_checkpoints(self):
+        slides = [dict(slide) for slide in self.catalog()]
+        for slide in slides:
+            slide["staging_dir"] = "StudyA"
+            slide["destination_dir"] = app_module._tq_destination_dir("StudyA", slide)
+        batches = [app_module.TQBatch(index, [slide]) for index, slide in enumerate(slides, 1)]
+        job = app_module.TQJob(
+            "locked-attempt", self.user.id, None, slides, slides,
+            batches=batches, transfer_id="locked-transfer",
+            output_path=self.root / "attempt.log",
+        )
+        job.new_transfer = True
+        job.catalog_batches = [[dict(slide)] for slide in slides]
+        unlocked = threading.Event()
+        attempted = threading.Event()
+        original_create = app_module.batch_catalog.create_transfer
+        saved = []
+        original_update = app_module.batch_catalog.update_transfer_batch
+
+        def create_when_unlocked(*args, **kwargs):
+            attempted.set()
+            if not unlocked.is_set():
+                raise sqlite3.OperationalError("database is locked")
+            return original_create(*args, **kwargs)
+
+        def save_checkpoint(*args, **kwargs):
+            saved.append((args[3], args[4], args[5]))
+            return original_update(*args, **kwargs)
+
+        def upload(_job, batch):
+            for slide in batch.slides:
+                _job.results[slide["original_path"]] = {"success": True, "error": ""}
+
+        with app_module._tq_state_lock:
+            app_module._tq_jobs[job.id] = job
+        try:
+            with (
+                mock.patch.object(app_module.batch_catalog, "create_transfer", side_effect=create_when_unlocked),
+                mock.patch.object(app_module.batch_catalog, "update_transfer_batch", side_effect=save_checkpoint),
+                mock.patch.object(app_module, "_tq_write_metadata_csv", return_value=self.root / "metadata.csv"),
+                mock.patch.object(app_module, "_tq_download_slides"),
+                mock.patch.object(app_module, "_tq_deidentify_slides"),
+                mock.patch.object(app_module, "_tq_upload_batch", side_effect=upload),
+                mock.patch.object(app_module, "_tq_write_transfer_log", return_value=self.root / "log.csv"),
+                mock.patch.object(app_module, "_tq_update_sdl_push_status", return_value=0),
+            ):
+                app_module._run_tq_job(job)
+                self.assertTrue(attempted.wait(1))
+                self.assertEqual("succeeded", job.status)
+                self.assertTrue(job.history_pending)
+                self.assertFalse(job.result_errors)
+                self.assertIsNone(app_module.batch_catalog.get_transfer(
+                    app_module.Config.INSTANCE_DIR, job.transfer_id
+                ))
+                response = self.client.get(f"/tq/jobs/{job.id}/output")
+                self.assertEqual("saving_history", response.get_json()["status"])
+                with self.client.session_transaction() as session:
+                    session["tq_job_id"] = job.id
+                with mock.patch.object(
+                    app_module.batch_catalog, "get_metadata",
+                    side_effect=AssertionError("page read locked catalog"),
+                ):
+                    page = self.client.get("/tq")
+                self.assertIn(b"Transfer finished; saving history", page.data)
+
+                unlocked.set()
+                deadline = time.monotonic() + 4
+                while job.history_pending and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertFalse(job.history_pending)
+                self.assertEqual("succeeded", app_module.batch_catalog.get_transfer(
+                    app_module.Config.INSTANCE_DIR, job.transfer_id
+                )["status"])
+                self.assertEqual(
+                    [(1, "finished", "completed"), (2, "finished", "completed")],
+                    saved,
+                )
+        finally:
+            unlocked.set()
+            with app_module._tq_state_lock:
+                app_module._tq_jobs.pop(job.id, None)
+
+    def test_stop_during_history_lock_is_saved_after_unlock(self):
+        slide = dict(self.catalog()[0])
+        slide["staging_dir"] = "StudyA"
+        slide["destination_dir"] = app_module._tq_destination_dir("StudyA", slide)
+        job = app_module.TQJob(
+            "stopped-attempt", self.user.id, None, [slide], [slide],
+            batches=[app_module.TQBatch(1, [slide])],
+            transfer_id="stopped-transfer", output_path=self.root / "attempt.log",
+        )
+        job.new_transfer = True
+        job.catalog_batches = [[dict(slide)]]
+        job.cancel_requested.set()
+        unlocked = threading.Event()
+        original_create = app_module.batch_catalog.create_transfer
+
+        def create_when_unlocked(*args, **kwargs):
+            if not unlocked.is_set():
+                raise sqlite3.OperationalError("database is locked")
+            return original_create(*args, **kwargs)
+
+        try:
+            with (
+                mock.patch.object(app_module.batch_catalog, "create_transfer", side_effect=create_when_unlocked),
+                mock.patch.object(app_module, "_tq_write_metadata_csv", return_value=self.root / "metadata.csv"),
+                mock.patch.object(app_module, "_tq_write_transfer_log", return_value=self.root / "log.csv"),
+                mock.patch.object(app_module, "_tq_update_sdl_push_status", return_value=0),
+            ):
+                app_module._run_tq_job(job)
+                self.assertEqual("interrupted", job.status)
+                self.assertTrue(job.history_pending)
+                unlocked.set()
+                deadline = time.monotonic() + 4
+                while job.history_pending and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertFalse(job.history_pending)
+                self.assertEqual("interrupted", app_module.batch_catalog.get_transfer(
+                    app_module.Config.INSTANCE_DIR, job.transfer_id
+                )["status"])
+        finally:
+            unlocked.set()
+
     def test_resume_after_download_reuses_staged_files_for_deidentification(self):
         slide = dict(self.catalog()[0])
         slide["staging_dir"] = "StudyA"
@@ -2426,9 +2550,11 @@ class TQTransferTests(unittest.TestCase):
         )
         selected[0]["staging_dir"] = "destination"
         reader = mock.Mock()
-        with mock.patch.object(
-            app_module.threading, "Thread", return_value=reader
-        ) as thread:
+        with (
+            mock.patch.object(app_module.threading, "Thread", return_value=reader) as thread,
+            mock.patch.object(app_module.batch_catalog, "create_transfer") as create_transfer,
+            mock.patch.object(app_module.batch_catalog, "start_transfer_attempt") as start_attempt,
+        ):
             job = app_module._start_tq_job(self.user.id, selected, slides)
 
         self.assertEqual(
@@ -2446,6 +2572,8 @@ class TQTransferTests(unittest.TestCase):
         self.assertIs(app_module._run_tq_job, thread.call_args.kwargs["target"])
         self.assertEqual((job,), thread.call_args.kwargs["args"])
         reader.start.assert_called_once_with()
+        create_transfer.assert_not_called()
+        start_attempt.assert_not_called()
 
     def test_worker_stages_deidentifies_then_uploads_and_cleans_success(self):
         slide = dict(self.catalog()[0])

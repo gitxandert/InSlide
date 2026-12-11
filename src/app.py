@@ -3842,6 +3842,7 @@ def _accession_metadata_rows(slides: Sequence[Dict[str, Any]]) -> List[Dict[str,
 _tq_state_lock = threading.Lock()
 _tq_config_lock = threading.Lock()
 _tq_catalog_lock = threading.Lock()
+_tq_history_writer_lock = threading.Lock()
 _tq_drafts: Dict[str, Dict[str, Any]] = {}
 _tq_jobs: Dict[str, "TQJob"] = {}
 _tq_active_job_id: Optional[str] = None
@@ -3920,6 +3921,15 @@ class TQJob:
         self.staging_complete = resume_upload
         self.output_path = output_path
         self.cancel_requested = threading.Event()
+        self.checkpoint_condition = threading.Condition()
+        self.pending_checkpoints: Dict[int, Tuple[int, str, str, str]] = {}
+        self.checkpoint_sequence = 0
+        self.history_final: Optional[Tuple[str, Optional[int], Optional[str]]] = None
+        self.history_pending = self.persisted
+        self.history_error: Optional[str] = None
+        self.new_transfer = False
+        self.initiated_by = owner_id
+        self.catalog_batches: List[List[Dict[str, Any]]] = []
 
 
 def _tq_append_output(job: TQJob, message: str) -> None:
@@ -3949,15 +3959,88 @@ def _tq_checkpoint(
 ) -> None:
     if not job.persisted:
         return
-    batch_catalog.update_transfer_batch(
-        Config.INSTANCE_DIR,
-        job.transfer_id,
-        job.id,
-        batch.number,
-        stage,
-        status,
-        error,
-    )
+    with job.checkpoint_condition:
+        job.checkpoint_sequence += 1
+        job.pending_checkpoints[batch.number] = (
+            job.checkpoint_sequence, stage, status, error
+        )
+        job.checkpoint_condition.notify()
+
+
+def _tq_display_status(job: TQJob) -> str:
+    if job.status == "running":
+        return "running"
+    if job.history_error:
+        return "history_failed"
+    return "saving_history" if job.history_pending else job.status
+
+
+def _tq_persist_job(job: TQJob) -> None:
+    def write(operation):
+        waiting = False
+        while True:
+            try:
+                result = operation()
+                if waiting:
+                    app.logger.info("TQ history database lock cleared for %s", job.id)
+                return result
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", None)
+                if code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} and (
+                    "locked" not in str(exc).lower()
+                ):
+                    raise
+                if not waiting:
+                    app.logger.warning("TQ history waiting for database lock for %s", job.id)
+                    waiting = True
+                time.sleep(1)
+
+    try:
+        # Attempt creation and completion must stay ordered across consecutive jobs.
+        with _tq_history_writer_lock:
+            if job.new_transfer:
+                write(lambda: batch_catalog.create_transfer(
+                    Config.INSTANCE_DIR, job.transfer_id, job.owner_id,
+                    job.catalog_batches[0][0]["staging_dir"], job.include_copath,
+                    job.deidentify, job.batch_size, job.catalog_batches,
+                ))
+            write(lambda: batch_catalog.start_transfer_attempt(
+                Config.INSTANCE_DIR, job.transfer_id, job.id,
+                job.initiated_by, str(job.output_path),
+            ))
+            while True:
+                with job.checkpoint_condition:
+                    while not job.pending_checkpoints and job.history_final is None:
+                        job.checkpoint_condition.wait()
+                    pending = next(iter(job.pending_checkpoints.items()), None)
+                    final = job.history_final
+                if pending is None:
+                    if final is not None:
+                        status, return_code, log_path = final
+                        saved_status = write(lambda: batch_catalog.finish_transfer_attempt(
+                            Config.INSTANCE_DIR, job.transfer_id, job.id,
+                            status, return_code, log_path,
+                            "Transfer stopped before all batches completed.",
+                        ))
+                        with _tq_state_lock:
+                            job.status = saved_status
+                            job.history_pending = False
+                        return
+                    continue
+                number, (sequence, stage, status, error) = pending
+                write(lambda: batch_catalog.update_transfer_batch(
+                    Config.INSTANCE_DIR, job.transfer_id, job.id,
+                    number, stage, status, error,
+                ))
+                with job.checkpoint_condition:
+                    if job.pending_checkpoints.get(number, (None,))[0] == sequence:
+                        del job.pending_checkpoints[number]
+    except Exception as exc:
+        app.logger.exception("Could not persist TQ transfer history")
+        with _tq_state_lock:
+            job.history_error = str(exc)
+            job.history_pending = False
+        _tq_append_output(job, f"\nTransfer history could not be saved: {exc}\n")
 
 
 def _tq_staging_root() -> Path:
@@ -5358,6 +5441,8 @@ def _tq_finalize_pipeline(job: TQJob) -> None:
 
 def _run_tq_job(job: TQJob) -> None:
     global _tq_active_job_id
+    if job.persisted:
+        threading.Thread(target=_tq_persist_job, args=(job,), daemon=True).start()
     staged_batches: queue.Queue = queue.Queue(maxsize=1)
     upload_batches: queue.Queue = queue.Queue(maxsize=1)
     finished = object()
@@ -5474,18 +5559,12 @@ def _run_tq_job(job: TQJob) -> None:
             if job.status == "running":
                 job.status = "failed"
                 job.return_code = job.return_code or 1
-            try:
-                job.status = batch_catalog.finish_transfer_attempt(
-                    Config.INSTANCE_DIR,
-                    job.transfer_id,
-                    job.id,
-                    job.status,
-                    job.return_code,
+            with job.checkpoint_condition:
+                job.history_final = (
+                    job.status, job.return_code,
                     str(job.log_path) if job.log_path else None,
-                    "Transfer stopped before all batches completed.",
                 )
-            except Exception:
-                app.logger.exception("Could not persist TQ transfer completion")
+                job.checkpoint_condition.notify()
         with _tq_state_lock:
             if _tq_active_job_id == job.id:
                 _tq_active_job_id = None
@@ -5577,41 +5656,17 @@ def _start_tq_job(
     transfer_id = transfer_id or uuid.uuid4().hex
     batches = batches or _tq_batches(slides, batch_size)
     job_id = uuid.uuid4().hex
+    catalog_batches = [[dict(slide) for slide in batch.slides] for batch in batches]
+    _tq_prepare_job_batches(job_id, batches)
     with _tq_state_lock:
         if _tq_active_job_id:
             active = _tq_jobs.get(_tq_active_job_id)
             if active and active.status == "running":
                 raise TQError("Another transfer is already running.")
-            _tq_active_job_id = None
-    output_path: Optional[Path] = None
-    try:
-        if new_transfer:
-            batch_catalog.create_transfer(
-                Config.INSTANCE_DIR,
-                transfer_id,
-                owner_id,
-                slides[0]["staging_dir"],
-                copath_path is not None,
-                deidentify,
-                batch_size,
-                [batch.slides for batch in batches],
-            )
-        _tq_prepare_job_batches(job_id, batches)
-        output_path = _tq_attempt_output_path(job_id)
-        batch_catalog.start_transfer_attempt(
-            Config.INSTANCE_DIR,
-            transfer_id,
-            job_id,
-            initiated_by or owner_id,
-            str(output_path),
-        )
-    except (KeyError, OSError, sqlite3.Error, ValueError) as exc:
-        if output_path is not None:
-            output_path.unlink(missing_ok=True)
-        if new_transfer:
-            batch_catalog.delete_pending_transfer(Config.INSTANCE_DIR, transfer_id)
-        raise TQError(str(exc)) from exc
-    with _tq_state_lock:
+        try:
+            output_path = _tq_attempt_output_path(job_id)
+        except OSError as exc:
+            raise TQError(str(exc)) from exc
         job = TQJob(
             job_id,
             owner_id,
@@ -5629,6 +5684,9 @@ def _start_tq_job(
             output_path=output_path,
         )
         job.config_result = config_result
+        job.new_transfer = new_transfer
+        job.catalog_batches = catalog_batches
+        job.initiated_by = initiated_by or owner_id
         _tq_jobs[job.id] = job
         _tq_active_job_id = job.id
     threading.Thread(target=_run_tq_job, args=(job,), daemon=True).start()
@@ -7629,9 +7687,16 @@ def tq_page():
     # Keep this response a small page shell. Existing catalog data is usable
     # immediately while periodic reconciliation handles source changes.
     _start_catalog_reconciler()
+    attempt_id = session.get("tq_job_id")
+    job = _tq_job_for_user(attempt_id)
+    pending_job = isinstance(job, TQJob) and (
+        job.history_pending or job.history_error
+    )
     discovery_warnings: List[str] = []
-    raw_warnings = batch_catalog.get_metadata(
-        Config.INSTANCE_DIR, "last_reconcile_warnings"
+    raw_warnings = (
+        None if pending_job else batch_catalog.get_metadata(
+            Config.INSTANCE_DIR, "last_reconcile_warnings"
+        )
     )
     if raw_warnings:
         try:
@@ -7663,12 +7728,20 @@ def tq_page():
     review = requested_view == "review" or (
         requested_view is None and draft_snapshot["phase"] == "review"
     )
-    attempt_id = session.get("tq_job_id")
-    job = _tq_job_for_user(attempt_id)
     cancel_requested = getattr(job, "cancel_requested", None)
     stop_requested = bool(cancel_requested and cancel_requested.is_set())
-    transfer = _tq_transfer_for_attempt(attempt_id) if attempt_id else None
-    if transfer is not None:
+    transfer = (
+        _tq_transfer_for_attempt(attempt_id)
+        if attempt_id and not pending_job else None
+    )
+    if pending_job:
+        job = {
+            "id": attempt_id,
+            "transfer_id": job.transfer_id,
+            "status": _tq_display_status(job),
+            "log_path": str(job.log_path) if job.log_path else None,
+        }
+    elif transfer is not None:
         attempt = batch_catalog.get_transfer_attempt(Config.INSTANCE_DIR, attempt_id)
         job = {
             "id": attempt_id,
@@ -8303,6 +8376,24 @@ def tq_stop(job_id: str):
 @app.route("/tq/jobs/<job_id>/output", methods=["GET"])
 @login_required
 def tq_job_output(job_id: str):
+    live_job = _tq_job_for_user(job_id)
+    if isinstance(live_job, TQJob):
+        try:
+            offset = max(0, int(request.args.get("offset", "0")))
+        except ValueError:
+            offset = 0
+        with _tq_state_lock:
+            output = live_job.output[offset:]
+            return jsonify(
+                {
+                    "output": output,
+                    "next_offset": len(live_job.output),
+                    "status": _tq_display_status(live_job),
+                    "return_code": live_job.return_code,
+                    "log_path": str(live_job.log_path) if live_job.log_path else None,
+                    "eof": True,
+                }
+            )
     transfer = _tq_transfer_for_attempt(job_id)
     attempt = batch_catalog.get_transfer_attempt(Config.INSTANCE_DIR, job_id)
     if transfer is None or attempt is None:
