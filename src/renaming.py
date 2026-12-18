@@ -22,7 +22,10 @@ from container_paths import runtime_path
 from copath_queue import QueueProtocolError, submit_query
 
 
-ORGANS = ("BRAIN", "BREAST", "TESTIS", "OTHER", "UNKNOWN")
+ORGANS = (
+    "BRAIN", "BREAST", "TESTIS", "PROSTATE", "LUNG", "OVARIAN", "SKIN",
+    "COLORECTAL", "HEADNECK", "OTHER", "UNKNOWN",
+)
 IMAGE_TYPES = ("WSI", "FNA", "XXX")
 SAMPLE_TYPES = ("RE", "BP", "XX")
 MAPPING_FIELDS = (
@@ -344,22 +347,89 @@ def clean_date(value: str) -> str:
             pass
     return "XXXXXXXX"
 
-MENINGES_TERMS = ["meninges", "meningioma"]
+ORGAN_ACQUISITION_PATTERNS = {
+    "OVARIAN": r"\b(?:ovary|ovaries|ovarian)\b|\btubes?,\s*ov\b",
+    "PROSTATE": r"\b(?:prostate|prostatic|cystoprostatectomy)\b",
+    "HEADNECK": r"\b(?:neck|oral|mouth|tongue|tonsil|oropharyn\w*|nasopharyn\w*|hypopharyn\w*|pharyn\w*|laryn\w*|vocal cords?|salivary glands?|parotid|submandibular|lip|gingiva|mandible|maxilla|nasal|nose|sinus contents|ethmoid)\b",
+    "BREAST": r"\b(?:breast|mammary|mastectomy|lumpectomy)\b",
+    "COLORECTAL": r"\b(?:colorectal|colon|colonic|rectum|rectal|cecum|cecal|sigmoid|hepatic flexure)\b",
+    "BRAIN": r"\b(?:brain|cerebr\w*|cerebell\w*|meninges?|meningioma|dura|pituitary)\b",
+    "LUNG": r"\b(?:lung|pulmonary|bronch\w*)\b",
+    "SKIN": r"\b(?:skin|cutaneous|dermal|epidermal)\b",
+    "TESTIS": r"\b(?:testis|testes|testicular)\b",
+}
+ORGAN_REPORT_PATTERNS = dict(ORGAN_ACQUISITION_PATTERNS)
+ORGAN_REPORT_PATTERNS["HEADNECK"] = (
+    r"\b(?:head and neck|oral cavity|mouth|tongue|tonsil|oropharyn\w*|"
+    r"nasopharyn\w*|hypopharyn\w*|pharyn\w*|laryn\w*|vocal cords?|"
+    r"salivary glands?|parotid|submandibular|lip|gingiva|mandible|maxilla|"
+    r"nasal|nose|sinonasal|ethmoid|sinus contents|paranasal sinus)\b|"
+    r"\b(?:left|right|anterior|posterior|lateral|clavicular|supraclavicular)\s+neck\b|"
+    r"\bneck(?: mass|,| dissection| region)\b"
+)
+ORGAN_REPORT_PATTERNS["BRAIN"] = (
+    r"\b(?:brain|cerebr\w*|cerebell\w*|frontal lobe|temporal lobe|"
+    r"parietal lobe|occipital lobe|cranial cavity|intracranial|posterior fossa|"
+    r"meninges?|meningioma|dura|pituitary|skull base|glioblastoma)\b"
+)
+ORGAN_ACQUISITION_PATTERNS = {
+    organ: re.compile(pattern, re.IGNORECASE)
+    for organ, pattern in ORGAN_ACQUISITION_PATTERNS.items()
+}
+ORGAN_REPORT_PATTERNS = {
+    organ: re.compile(pattern, re.IGNORECASE)
+    for organ, pattern in ORGAN_REPORT_PATTERNS.items()
+}
+GENERIC_ACQUISITION = re.compile(
+    r"(?:slides?.*consult.*|blocks?.*consult.*|dp consult.*|"
+    r"other specimen not stated|soft tissue(?:, (?:biopsy|lipoma))?|"
+    r"margins, soft tissue|core bx fna|precision core bx(?: \(bl\))?|"
+    r"fna, (?:other|palpable|soft tissue|abdomen|pelvic|retroperitoneal|chest wall)|"
+    r"generic .*|slide prep|miscellaneous cytology|cyst(?: \(bl\))?|"
+    r"flow cytometry, other specimen not stated)", re.IGNORECASE,
+)
+DIAGNOSIS_END = re.compile(
+    r"\n(?:Addendum Diagnosis|Addendum Comment|Clinical History|Clinical Summary|"
+    r"Microscopic Description|Gross Description):", re.IGNORECASE,
+)
+SKIN_REPORT_PATTERN = re.compile(
+    r"^[^\n]*\b(?:skin|cutaneous)\b[^\n]{0,160}"
+    r"\b(?:biopsy|excision|resection|punch|shave)\b[^\n]*:",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def organ_matches(row: Optional[Dict[str, str]]) -> List[Dict[str, str]]:
+    """Return candidate organs and the CoPath text that matched each one."""
+    if not row:
+        return []
+    acquisition = row.get("sample_acquisition_type") or ""
+    matches = {
+        organ: {"organ": organ, "source": "Sample acquisition type", "text":
+                next((part.strip() for part in acquisition.split(";") if pattern.search(part)), acquisition)}
+        for organ, pattern in ORGAN_ACQUISITION_PATTERNS.items()
+        if pattern.search(acquisition)
+    }
+    if not matches and (not acquisition.strip() or all(
+        GENERIC_ACQUISITION.fullmatch(part.strip())
+        for part in acquisition.split(";")
+    )):
+        diagnosis = DIAGNOSIS_END.split(compile_report(row), maxsplit=1)[0]
+        for organ, pattern in ORGAN_REPORT_PATTERNS.items():
+            match = SKIN_REPORT_PATTERN.search(diagnosis) if organ == "SKIN" else pattern.search(diagnosis)
+            if match:
+                excerpt = " ".join(diagnosis[max(0, match.start() - 60):match.end() + 60].split())
+                matches[organ] = {"organ": organ, "source": "Report", "text": excerpt}
+    if "BRAIN" in matches:
+        matches.pop("HEADNECK", None)
+    return list(matches.values())
+
+
 def derive_organ(row: Optional[Dict[str, str]]) -> str:
     if row is None:
         return "UNKNOWN"
-    text = (row.get("sample_acquisition_type") or "").lower()
-    for needle, organ in (("brain", "BRAIN"), ("breast", "BREAST"), ("testis", "TESTIS")):
-        if needle in text:
-            return organ
-    ex_text = " ".join((text, compile_report(row))).lower()
-    for needle, organ in (("brain", "BRAIN"), ("breast", "BREAST"), ("testis", "TESTIS")):
-        if needle in ex_text:
-            return organ
-    for term in MENINGES_TERMS:
-        if term in ex_text:
-            return "BRAIN"
-    return "OTHER"
+    matches = organ_matches(row)
+    return matches[0]["organ"] if len(matches) == 1 else "OTHER"
 
 RESECTION_TERMS = ["resection", "excision"]
 def derive_sample_type(row: Optional[Dict[str, str]]) -> str:
@@ -1402,6 +1472,7 @@ def group_mapping(rows: Sequence[Dict[str, str]], reports: Dict[str, Dict[str, s
         accession = display_accessions[key]
         report = reports.get(key, {})
         active = active_mapping_rows(slides)
+        candidates = organ_matches(report)
         result.append({
             "accession": accession, "shared": (active or slides)[0], "slides": slides,
             "approved": bool(active) and all(
@@ -1409,6 +1480,7 @@ def group_mapping(rows: Sequence[Dict[str, str]], reports: Dict[str, Dict[str, s
             ),
             "has_active": bool(active),
             "report": compile_report(report),
+            "organ_candidates": candidates if len(candidates) > 1 else [],
         })
     return result
 

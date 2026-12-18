@@ -183,7 +183,7 @@ class Config:
         os.path.join(BASE_DIR, "logs", "Slide_Digitization_Log.xlsx"),
     )
     SDL_SHEET_NAME = "general"
-    SDL_ORGANS = ("BRAIN", "BREAST", "TESTIS", "OTHER", "UNKNOWN", "CYTO")
+    SDL_ORGANS = (*renaming.ORGANS, "CYTO")
     SDL_SCANNERS = ("-----", "RSCH1 (SS12797)", "CLIN1 (SS12602)")
     TQ_EXECUTABLE = os.environ.get(
         "TQ_EXECUTABLE", "tq.exe" if os.name == "nt" else "tq"
@@ -8631,6 +8631,7 @@ def renaming_page():
     )
     return render_template(
         "renaming.html", batches=batches, context=context, groups=groups,
+        organs=renaming.ORGANS,
         signature=signature, discovery_warnings=discovery_warnings,
         messages=flash_messages(), job_state=_renaming_job_state(context.id),
         history_job=history_job, history_failures=history_failures,
@@ -8744,6 +8745,7 @@ def _renaming_group_html(
         "_renaming_group.html",
         context=context,
         group=group,
+        organs=renaming.ORGANS,
         signature=signature,
         group_key=f"updated-{uuid.uuid4().hex}",
         job_state=_renaming_job_state(context.id),

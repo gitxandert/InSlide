@@ -26,6 +26,23 @@ def write_csv(path, fields, rows):
 
 
 class RenamingDataTests(unittest.TestCase):
+    def test_organ_candidates_and_brain_precedence(self):
+        brain = {"sample_acquisition_type": "Brain, biopsy; nasal content"}
+        self.assertEqual(["BRAIN"], [match["organ"] for match in renaming.organ_matches(brain)])
+        self.assertEqual("BRAIN", renaming.derive_organ(brain))
+
+        mixed = {"sample_acquisition_type": "Colon, biopsy; Ovary +/- tube"}
+        matches = renaming.organ_matches(mixed)
+        self.assertEqual({"COLORECTAL", "OVARIAN"}, {match["organ"] for match in matches})
+        self.assertTrue(all(match["source"] == "Sample acquisition type" and match["text"] for match in matches))
+        self.assertEqual("OTHER", renaming.derive_organ(mixed))
+
+        report = {"sample_acquisition_type": "Soft tissue, biopsy",
+                  "report": "Final Diagnosis:\nBreast excision. Skin punch biopsy:"}
+        matches = renaming.organ_matches(report)
+        self.assertEqual({"BREAST", "SKIN"}, {match["organ"] for match in matches})
+        self.assertTrue(all(match["source"] == "Report" and match["text"] for match in matches))
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
@@ -916,6 +933,30 @@ class RenamingPageTests(unittest.TestCase):
         self.assertIn(b'class="success approve-button"', detail.data)
         self.assertIn(b'Accession changed. Consider requerying CoPath.', detail.data)
         self.assertIn(b'>Requery CoPath</button>', detail.data)
+
+    def test_page_shows_organ_ambiguity_with_evidence(self):
+        write_csv(
+            self.batch / "pending_CoPath_data.csv",
+            ["accession_id", "sample_acquisition_type", "report"],
+            [{"accession_id": "NP25-100", "sample_acquisition_type": "Colon, biopsy; Ovary +/- tube", "report": ""}],
+        )
+        response = self.client.get(f"/renaming?batch={self.batch_id}")
+        self.assertEqual(200, response.status_code)
+        self.assertIn(b'Possible organs from CoPath', response.data)
+        self.assertIn(b'COLORECTAL', response.data)
+        self.assertIn(b'Colon, biopsy', response.data)
+        self.assertIn(b'OVARIAN', response.data)
+        self.assertIn(b'Ovary +/- tube', response.data)
+        self.assertIn(b'<option value="" selected disabled>Select organ</option>', response.data)
+
+        write_csv(
+            self.batch / "pending_CoPath_data.csv",
+            ["accession_id", "sample_acquisition_type", "report"],
+            [{"accession_id": "NP25-100", "sample_acquisition_type": "Brain, biopsy; nasal content", "report": ""}],
+        )
+        response = self.client.get(f"/renaming?batch={self.batch_id}")
+        self.assertNotIn(b'organ-ambiguity', response.data)
+        self.assertNotIn(b'<option value="" selected disabled>Select organ</option>', response.data)
 
     def test_duplicate_only_batch_is_read_only_and_can_be_finished(self):
         _, rows, _ = app_module._load_batch_document(

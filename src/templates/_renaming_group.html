@@ -8,7 +8,7 @@
         <input name="accession_id" value="{{ group.shared.AccessionID }}" aria-describedby="requery-suggestion-{{ group_key }}" required {% if not group.has_active %}disabled{% endif %}>
         <small class="requery-suggestion" id="requery-suggestion-{{ group_key }}" hidden>Accession changed. Consider requerying CoPath.</small>
     </div>
-    <div class="cell"><select name="organ" {% if not group.has_active %}disabled{% endif %}>{% for value in ['BRAIN','BREAST','TESTIS','OTHER','UNKNOWN'] %}<option {% if group.shared.Organ==value %}selected{% endif %}>{{ value }}</option>{% endfor %}</select></div>
+    <div class="cell"><select name="organ" aria-label="Organ" required {% if not group.has_active %}disabled{% endif %}>{% if group.organ_candidates and not group.approved and group.has_active %}<option value="" selected disabled>Select organ</option>{% endif %}{% for value in organs %}<option {% if group.shared.Organ==value and (not group.organ_candidates or group.approved or not group.has_active) %}selected{% endif %}>{{ value }}</option>{% endfor %}</select></div>
     <div class="cell"><input name="pid" value="{{ group.shared.PID }}" maxlength="6" required readonly></div>
     <div class="cell"><input name="accession_date" value="{{ group.shared.AccessionDate }}" maxlength="8" required {% if not group.has_active %}disabled{% endif %}></div>
     <div class="cell"><input name="timepoint" value="{{ group.shared.Timepoint }}" maxlength="4" required {% if not group.has_active %}disabled{% endif %}></div>
@@ -20,6 +20,12 @@
         <button class="success approve-button" type="submit" {% if not group.has_active or job_state.status in ('preparing','retrying','finalizing') %}disabled{% endif %}>Approve</button>
         <button class="secondary retry-button" type="submit" formaction="{{ url_for('renaming_retry', batch_id=context.id) }}" {% if not group.has_active or job_state.status in ('preparing','retrying','finalizing') %}disabled{% endif %}>Requery CoPath</button>
     </div>
+    {% if group.organ_candidates %}
+    <div class="expanded organ-ambiguity" {% if not group.approved and group.has_active %}role="alert"{% endif %}>
+        <strong>Possible organs from CoPath.{% if not group.approved and group.has_active %} Choose organ before approving.{% endif %}</strong>
+        <ul>{% for candidate in group.organ_candidates %}<li><strong>{{ candidate.organ }}</strong> ({{ candidate.source }}): {{ candidate.text }}</li>{% endfor %}</ul>
+    </div>
+    {% endif %}
     <div class="expanded" id="slides-{{ group_key }}" hidden>
         <div class="slide"><strong>Original path</strong><strong>Stain</strong><strong>Block</strong><strong>Section</strong><strong>New name</strong></div>
         {% for slide in group.slides %}
